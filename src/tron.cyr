@@ -100,7 +100,9 @@ fn tron_policy_path(t) { return load64(t + 48); }
 #  Returns TRON_ERR_IO, with no path stored, when the copy cannot be
 #  allocated: a reload then fails rather than reading an old path.
 fn tron_set_policy_path(t, path) {
+    var k = _tron_keep_begin();
     var c = _audit_dup_cstr(path);
+    _tron_keep_end(k);
     store64(t + 48, c);
     if (c == 0 && path != 0) { return TRON_ERR_IO; }
     return TRON_ERR_NONE;
@@ -178,6 +180,9 @@ fn tron_load_policy(t, toml_cstr) {
 #  Load a policy from a file path and stash the path for later reload.
 #  Returns TRON_ERR_NONE on success, TRON_ERR_IO on read failure,
 #  TRON_ERR_POLICY_CONFIG on parse failure.
+#  The buffer is made once and kept, on the freelist: a block on the heap
+#  would be gone after the host's alloc_reset or the scope of the load
+#  that made it.
 var _tron_policy_read_buf = 0;
 var _tron_policy_read_cap = 262144;      #  256 KB — same cap as lib/toml.cyr
 
@@ -185,7 +190,7 @@ fn tron_load_policy_file(t, path) {
     if (tron_policy_signed(t) == 1) { return TRON_ERR_SIGNATURE; }
     if (path == 0) { return TRON_ERR_IO; }
     if (_tron_policy_read_buf == 0) {
-        _tron_policy_read_buf = alloc(_tron_policy_read_cap + 1);
+        _tron_policy_read_buf = fl_alloc(_tron_policy_read_cap + 1);
     }
     if (_tron_policy_read_buf == 0) { return TRON_ERR_IO; }
     var n = file_read_all(path, _tron_policy_read_buf, _tron_policy_read_cap);
@@ -304,10 +309,14 @@ fn tron_check(t, call) {
         }
     }
     #  5. Pattern analysis
+    #     A call the analyzer could not record is flagged: judged without it,
+    #     the history would read clean.
     if (tron_config_analyze_patterns(cfg) != 0) {
-        pattern_record(load64(t + 16), call);
-        var hour = _pat_hour_from_ns(tool_call_timestamp(call));
-        var anomaly = pattern_check_anomaly(load64(t + 16), agent_id, hour);
+        var anomaly = "analyzer state unavailable";
+        if (pattern_record(load64(t + 16), call) == 0) {
+            var hour = _pat_hour_from_ns(tool_call_timestamp(call));
+            anomaly = pattern_check_anomaly(load64(t + 16), agent_id, hour);
+        }
         if (anomaly != 0 && pending == 0) { pending = verdict_flag(_tron_format_anomaly(anomaly)); }
     }
     #  6. Cross-agent correlation

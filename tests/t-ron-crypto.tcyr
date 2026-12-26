@@ -24,15 +24,11 @@ include "lib/sakshi.cyr"
 # carve; standalone modules retired from the 6.1.35+ snapshot). (2.1.6)
 include "lib/bayan.cyr"
 include "lib/net.cyr"
-# atomic/thread/thread_local before sigil — sigil 3.7.14's serial hash
-# path self-installs a TLS scratch bank (thread_local_get) and its
-# parallel batch verify spawns thread workers; missing these, libro's
-# chain_append SHA-256 SIGILLs at first crypto use. (2.1.5; reaffirmed 2.1.6)
+# atomic / thread / thread_local and ct / keccak / random before sigil, as in
+# src/main.cyr.
 include "lib/atomic.cyr"
 include "lib/thread.cyr"
 include "lib/thread_local.cyr"
-# ct/keccak/random before sigil — sigil 3.7.14 ML-DSA + AES-GCM
-# reference ct_eq_bytes_lens / _keccak_* / random_bytes; cyrius is single-pass.
 include "lib/ct.cyr"
 include "lib/keccak.cyr"
 include "lib/random.cyr"
@@ -485,6 +481,90 @@ fn test_sighup_bad_fd() {
     return 0;
 }
 
+#  ---- allocation scopes ------------------------------------------------
+#
+#  A host's arena around one call. _t_host_done takes the arena back and
+#  writes over all of it, as the host's next request would, so whatever a
+#  call left there for a later one is gone.
+
+var _T_HOST_BYTES = 1048576;
+var _t_host = 0;
+
+fn _t_host_call() {
+    if (_t_host == 0) { _t_host = arena_allocator(_T_HOST_BYTES); }
+    alloc_push(_t_host);
+    return 0;
+}
+
+fn _t_host_done() {
+    alloc_pop();
+    reset_via(_t_host);
+    memset(alloc_via(_t_host, _T_HOST_BYTES), 0x41, _T_HOST_BYTES);
+    reset_via(_t_host);
+    return 0;
+}
+
+fn test_scope_signed_policy() {
+    test_group("scope: a signed policy loaded inside a scope reloads after it");
+    var sk = alloc(64);
+    var pk = alloc(32);
+    ed25519_generate_keypair(sk, pk);
+    var path = "/tmp/tron_scope_signed.toml";
+    _t_write_signed(path, "/tmp/tron_scope_signed.toml.sig", "[agent.\"one\"]\nallow = [\"x\"]\n", sk);
+    var verifier = policy_verifier_new();
+    var t = tron_new(tron_config_default());
+    _t_host_call();
+    var i = 0;
+    while (i < 20) { policy_verifier_add_key(verifier, pk); i = i + 1; }
+    var rc = tron_verify_and_load_policy(t, verifier, path);
+    _t_host_done();
+    assert_eq(rc, TRON_ERR_NONE, "loaded");
+    var k1, r1 = policy_check(tron_policy(t), "one", "x");
+    assert_eq(k1, PR_ALLOW, "in force");
+    _t_write_signed(path, "/tmp/tron_scope_signed.toml.sig", "[agent.\"two\"]\nallow = [\"x\"]\n", sk);
+    assert_eq(tron_reload_policy(t), TRON_ERR_NONE, "the path and the keys are held");
+    var k2, r2 = policy_check(tron_policy(t), "two", "x");
+    assert_eq(k2, PR_ALLOW, "the reloaded policy is in force");
+    return 0;
+}
+
+#  Runs last: alloc_reset ends every block the tests above made. Every
+#  buffer the module keeps between calls is in use by now.
+fn test_reset_keeps_buffers() {
+    test_group("reset: file, signal and cipher buffers outlive alloc_reset");
+    _t_host = 0;
+    var span = alloc_used();
+    alloc_reset();
+    #  From here the heap is handed out again: `mine` lies where every block
+    #  of this run was, and no call may write into it.
+    var mine = alloc(span);
+    memset(mine, 7, span);
+    var sk = alloc(64);
+    var pk = alloc(32);
+    ed25519_generate_keypair(sk, pk);
+    var path = "/tmp/tron_reset.toml";
+    _t_write_signed(path, "/tmp/tron_reset.toml.sig", "[agent.\"one\"]\nallow = [\"x\"]\n", sk);
+    var t = tron_new(tron_config_default());
+    assert_eq(tron_load_policy_file(t, path), TRON_ERR_NONE, "a policy file loads");
+    var verifier = policy_verifier_new();
+    policy_verifier_add_key(verifier, pk);
+    assert_eq(tron_verify_and_load_policy(t, verifier, path), TRON_ERR_NONE, "a signed one verifies");
+    var fd = sighup_init();
+    sys_kill(sys_getpid(), SIGHUP);
+    assert_eq(sighup_drain_and_reload(fd, t), TRON_ERR_NONE, "SIGHUP reloads it");
+    sighup_close(fd);
+    var key = alloc(32); var nonce = alloc(12); var data = alloc(128); var out = alloc(128); var back = alloc(128);
+    memset(key, 1, 32); memset(nonce, 2, 12); memset(data, 3, 128);
+    cc20_xor(key, nonce, 1, data, 128, out);
+    cc20_xor(key, nonce, 1, out, 128, back);
+    assert_eq(memeq(back, data, 128), 1, "the cipher round-trips");
+    var i = 0;
+    var same = 1;
+    while (i < span) { if (load8(mine + i) != 7) { same = 0; } i = i + 1; }
+    assert_eq(same, 1, "none of it wrote into a block of the heap's");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_tron_load_policy_file();
@@ -507,6 +587,8 @@ fn main() {
     test_chacha20_counter_guard();
     test_audit_ring_view_exact();
     test_sighup_bad_fd();
+    test_scope_signed_policy();
+    test_reset_keeps_buffers();
     return assert_summary();
 }
 

@@ -9,7 +9,7 @@ detection, anomaly analysis.
 - **Type**: Flat Cyrius library crate (consumed via
   `dist/t-ron.cyr` per `DEPS-PATTERN.md`).
 - **Language**: Cyrius (pin in `cyrius.cyml`,
-  `cyrius = "6.7.18"` as of 2.2.4). `cyrius.cyml
+  `cyrius = "6.7.24"` as of 2.2.6). `cyrius.cyml
   [package].cyrius` is the single source of truth — the legacy
   `.cyrius-toolchain` file was retired at 2.1.3. CI and release
   both read the pin from the manifest; there is no second place
@@ -43,8 +43,8 @@ bote, patra via libro). Since 6.6.18 the sidecar lists only the leaves
 the bundle's compile-verify proves it needs (`regex`, `net`,
 `syscalls`); the named deps' own `# Requires` blocks bring the rest.
 Consumers need a `[deps] stdlib` array only for stdlib modules their
-own code calls. Re-verified end-to-end at 2.2.4 (cyrius 6.7.18) with a
-clean-room consumer.
+own code calls. Re-verified end-to-end at 2.2.6 (cyrius 6.7.24) with a
+clean-room consumer. Consumers need cyrius 6.7.21 or later.
 
 ### ⚠️ Dep-name ↔ module-basename rule (load-bearing)
 
@@ -86,6 +86,10 @@ intelligence.
      `CYRIUS_DCE=1`)
    - `CYRIUS_STATS=1 cyrius build ...` (capacity meter — fn_table
      / identifiers / code_size)
+   - `cyrius fuzz --poison` (generated text into the scanner, the
+     injection detector, the policy loader, the LLM-reply parser,
+     the safety engine, the gate and the tools, with freed memory
+     filled)
    - `cyrius distlib` + `git diff --exit-code dist/t-ron.cyr`
      (bundle matches source)
 3. Get baseline benchmarks — record `bench-history.csv` row.
@@ -138,7 +142,7 @@ intelligence.
 - **Never skip benchmarks.** Numbers don't lie. The CSV history
   is the proof.
 - **Tests + benchmarks are the way.** Minimum 80 % coverage
-  target; the 902-assertion baseline (407 + 64 + 239 + 192) is the
+  target; the 1,216-assertion baseline (542 + 73 + 324 + 277) is the
   current floor.
 - **Own the stack.** If an AGNOS crate wraps an external lib,
   depend on the AGNOS crate.
@@ -161,6 +165,13 @@ intelligence.
   must.** Owned-copy `_audit_dup_cstr`-style helpers exist
   exactly because some flows demand it; do not gratuitously dup
   in the hot path.
+- **What a later call reads never comes from a bare `alloc`.** A host
+  may run each call inside its own allocation scope and take the memory
+  back. State that outlives a call is static, on the freelist
+  (`fl_alloc`, the `_a` verbs with `fl_allocator()`), or allocated
+  between `_tron_keep_begin()` and `_tron_keep_end()` (`src/gate.cyr`).
+  A string the caller hands in to be kept is copied there: the buffer is
+  the caller's to reuse.
 - **Vec arena over HashMap** — when indices are known, direct
   access beats hashing.
 - **Feature-gate optional deps** — consumers pull only what they

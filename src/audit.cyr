@@ -150,8 +150,17 @@ fn _audit_next_id(a) {
     return id;
 }
 
-#  Log a verdict to both the ring buffer and the libro chain.
+#  Log a verdict to both the ring buffer and the libro chain. Both keep
+#  what they are given, so all of it is made outside any allocation scope
+#  of the host's (see gate.cyr).
 fn audit_log(a, call, verdict) {
+    var k = _tron_keep_begin();
+    _audit_log(a, call, verdict);
+    _tron_keep_end(k);
+    return 0;
+}
+
+fn _audit_log(a, call, verdict) {
     var kind = verdict_kind(verdict);
     var reason = verdict_reason(verdict);
     var deny_code = 0 - 1;
@@ -176,7 +185,9 @@ fn audit_log(a, call, verdict) {
     var sev   = _audit_severity_for(kind);
     var src_s = str_from("t-ron");
     var act_s = _audit_action_for(kind);
-    var ag_s  = str_from(agent_id);
+    #  libro keeps this pointer, and the call's own agent_id is the
+    #  caller's to reuse once the call returns: name the event's copy.
+    var ag_s  = str_from(security_event_agent_id(e));
     chain_append_with_agent(chain, sev, src_s, act_s, details, ag_s);
     return 0;
 }

@@ -191,13 +191,23 @@ fn rate_limiter_check(r, agent_id, tool_name) {
     }
     if (b == 0) {
         if (map_count(buckets) >= RATE_MAX_BUCKETS) { return 0; }
-        var nk = _rate_bucket_key(agent_id, tool_name);
-        if (nk == 0) { return 0; }
-        b = bucket_new(_rate_effective_cpm(r, agent_id));
+        var k = _tron_keep_begin();
+        b = _rate_add_bucket(r, agent_id, tool_name);
+        _tron_keep_end(k);
         if (b == 0) { return 0; }
-        map_set(buckets, nk, b);
     }
     return bucket_try_consume(b);
+}
+
+#  A full bucket for a pair seen for the first time; 0 when it cannot be
+#  allocated.
+fn _rate_add_bucket(r, agent_id, tool_name) {
+    var nk = _rate_bucket_key(agent_id, tool_name);
+    if (nk == 0) { return 0; }
+    var b = bucket_new(_rate_effective_cpm(r, agent_id));
+    if (b == 0) { return 0; }
+    map_set(load64(r), nk, b);
+    return b;
 }
 
 #  Drop every per-agent override and return existing buckets to the
@@ -205,7 +215,9 @@ fn rate_limiter_check(r, agent_id, tool_name) {
 #  overrides, so an agent whose rate_limit section was removed does not
 #  keep its old limit.
 fn rate_limiter_clear_rates(r) {
+    var kept = _tron_keep_begin();
     store64(r + 16, map_new());
+    _tron_keep_end(kept);
     var buckets = load64(r);
     var keys = map_keys(buckets);
     var n = vec_len(keys);
@@ -225,11 +237,15 @@ fn rate_limiter_set_rate(r, agent_id, cpm) {
     #  Store per-agent override (copy into owned cstring so the hashmap
     #  keeps its own reference independent of caller lifetime).
     var alen = strlen(agent_id);
+    var kept = _tron_keep_begin();
     var owned = alloc(alen + 1);
+    if (owned != 0) {
+        memcpy(owned, agent_id, alen);
+        store8(owned + alen, 0);
+        map_set(load64(r + 16), owned, cpm);
+    }
+    _tron_keep_end(kept);
     if (owned == 0) { return 0 - 1; }
-    memcpy(owned, agent_id, alen);
-    store8(owned + alen, 0);
-    map_set(load64(r + 16), owned, cpm);
 
     #  Update all existing buckets keyed by agent_id\x1f*.
     var buckets = load64(r);

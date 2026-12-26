@@ -67,29 +67,51 @@ JSON-RPC request ──► security_gate_dispatch(gate, request, agent_id)
 
 ## The pipeline: `tron_check`
 
-Checks run in order, and the first that decides returns. Every return writes
-its verdict to the audit log first.
+Checks run in order. A deny returns at once. A flag does not: it is held while
+the later checks run, any of them may still deny, and the call ends with the
+first flag raised if none does. Every return writes its verdict to the audit log
+first.
 
 | Step | Check | Decides |
 |---|---|---|
 | 0 | `tron_is_safe_identifier` on agent ID and tool name | Deny (`unauthorized`) when empty, over 256 bytes, or holding a byte outside printable ASCII |
 | 1 | Parameter size against `max_param_size` | Deny (`parameter_too_large`) |
-| 2 | Policy: deny list, then allow list | Deny (`unauthorized`); an unknown agent or tool gets its configured default action |
+| 2 | Policy: deny list, then allow list | Deny (`unauthorized`); an unknown agent or tool gets its configured default action, deny, flag or allow |
 | 3 | Rate limit, per agent and tool | Deny (`rate_limited`) |
 | 4 | Payload scan, if `scan_payloads` | Deny (`injection_detected`) |
-| 5 | Pattern analysis, if `analyze_patterns` | Flag (the call proceeds) |
-| 6 | Cross-agent correlation, if `enable_correlation` | Flag (the call proceeds) |
+| 5 | Pattern analysis, if `analyze_patterns` | Flag (the call proceeds), also when the call cannot be recorded |
+| 6 | Cross-agent correlation, if `enable_correlation` | Flag (the call proceeds), also when the call cannot be recorded |
 | — | Nothing decided | Allow |
 
-A flag from step 5 returns before step 6 runs.
+## Memory
+
+Three kinds, by who needs it after the call:
+
+- **The call's own** (a verdict, a reason, a response) comes from `alloc`. A
+  host that runs the call in its own allocation scope can take it back.
+- **State that expires** (the correlation detector's records and names, the
+  safety engine's rate buckets) is on the freelist and freed once it is out
+  of its window. The detector goes by the timestamps it is given: if they go
+  back past a sweep, records they would have counted are gone.
+- **State that stays** (policies, rate buckets in `rate`, call histories,
+  audit events, the libro chain and the safety violation log) is allocated
+  between `_tron_keep_begin()` and `_tron_keep_end()` in `gate`, which keep it
+  out of a host's scope. Strings it was given are copied there too. A policy
+  is parsed there as well, so what the parser allocates stays, also when the
+  policy is refused. Tables and reused buffers are static or on the freelist,
+  the only state `alloc_reset` leaves.
+
+The [integration guide](../guides/integration.md#giving-a-calls-memory-back)
+says what this means for a host.
 
 ## Concurrency
 
 **t-ron is single-threaded.** Nothing in `src/` takes a lock, and several
 modules keep process-wide state: lazily built keyword tables in `scanner` and
-`pattern`, shared read buffers in `tron`, `signing` and `signal`, the
-ChaCha20 state in `crypto_chacha20`, and the one `TRon` the MCP tool handlers
-use (`tools_bind`). Drive a `TRon`, and the tool handlers, from one thread.
+`safety`, shared buffers in `scanner`, `tron`, `signing`, `signal` and
+`llm_scan`, the one allow verdict in `gate`, the ChaCha20 state in
+`crypto_chacha20`, and the one `TRon` the MCP tool handlers use
+(`tools_bind`). Drive a `TRon`, and the tool handlers, from one thread.
 Running two `TRon`s on two threads still shares those buffers.
 
 ## Integration points
@@ -99,7 +121,7 @@ Running two `TRon`s on two threads still shares those buffers.
 | bote | `SecurityGate` wraps its `Dispatcher`; t-ron's tools register in its `ToolRegistry` | t-ron intercepts bote's requests |
 | libro | `audit` appends every verdict to a libro chain | t-ron writes to libro |
 | sigil | Ed25519 for signed policies and the encrypted export's signature | t-ron calls sigil |
-| hoosh | `llm_scan` posts payloads for an LLM verdict | optional, t-ron calls hoosh |
+| hoosh | `llm_scan` posts payloads for an LLM verdict; its request does not match hoosh's API yet ([roadmap](../development/roadmap.md)) | optional, t-ron calls hoosh |
 | SecureYeoman | The T.Ron personality reads `query_*` and calls the MCP tools | SecureYeoman reads t-ron |
 
 ## Consumers

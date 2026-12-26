@@ -21,14 +21,11 @@ include "lib/sakshi.cyr"
 # bayan — consolidated json/base64/bigint stdlib bundle (cyrius 6.1.25
 # carve; standalone modules retired from the 6.1.35+ snapshot). (2.1.6)
 include "lib/bayan.cyr"
-# atomic/thread/thread_local before sigil — sigil 3.7.14's serial hash
-# path self-installs a TLS scratch bank (thread_local_get) and its
-# parallel batch verify spawns thread workers. (2.1.5; reaffirmed 2.1.6)
+# atomic / thread / thread_local and ct / keccak / random before sigil, as in
+# src/main.cyr.
 include "lib/atomic.cyr"
 include "lib/thread.cyr"
 include "lib/thread_local.cyr"
-# ct/keccak/random before sigil — sigil 3.7.14 ML-DSA + AES-GCM
-# reference ct_eq_bytes_lens / _keccak_* / random_bytes; cyrius is single-pass.
 include "lib/ct.cyr"
 include "lib/keccak.cyr"
 include "lib/random.cyr"
@@ -830,6 +827,335 @@ fn test_alloc_failure_blocks() {
     return 0;
 }
 
+#  ---- allocation scopes ------------------------------------------------
+#
+#  A host's arena around one call. _t_host_done takes the arena back and
+#  writes over all of it, as the host's next request would, so whatever a
+#  call left there for a later one is gone.
+
+var _T_HOST_BYTES = 1048576;
+var _t_host = 0;
+
+fn _t_host_call() {
+    if (_t_host == 0) { _t_host = arena_allocator(_T_HOST_BYTES); }
+    alloc_push(_t_host);
+    return 0;
+}
+
+fn _t_host_done() {
+    alloc_pop();
+    reset_via(_t_host);
+    memset(alloc_via(_t_host, _T_HOST_BYTES), 0x41, _T_HOST_BYTES);
+    reset_via(_t_host);
+    return 0;
+}
+
+#  A copy of `s` where alloc() puts it: in a scope, the host's arena, as a
+#  string read out of a request is.
+fn _t_copy(s) {
+    var n = strlen(s) + 1;
+    var b = alloc(n);
+    memcpy(b, s, n);
+    return b;
+}
+
+#  The bucket held for (agent, rule), or 0.
+fn _t_bucket(e, agent_id, rule) {
+    var key = _safety_rate_key(agent_id, rule);
+    var bucket = map_get(load64(e + 16), key);
+    fl_free(key);
+    return bucket;
+}
+
+fn test_rate_idle_buckets_evicted() {
+    test_group("rate: idle buckets are given back");
+    fl_poison_enable();
+    var live0 = fl_live_count();
+    var r = _safety_mk_rate_rule("r-idle", "d", "", 2, SS_LOW);
+    var e = _one_policy_engine(SE_BLOCK, r);
+    var busy = safety_action_new(AT_SYSTEM_COMMAND, "x");
+    var agent = alloc(24);
+    var i = 0;
+    while (i < 5000) {
+        store8(agent + 6 + fmt_int_buf(i, agent + 6), 0);
+        memcpy(agent, "agent-", 6);
+        safety_engine_check_action(e, agent, busy);
+        #  Age its one timestamp out of the window, as a minute would.
+        vec_set(_t_bucket(e, agent, r), 0, 1);
+        i = i + 1;
+    }
+    var m = load64(e + 16);
+    assert_eq((map_count(m) <= 64), 1, "at most 64 buckets are held");
+    assert_eq((fl_live_count() - live0 <= 3 * 64 + 4), 1, "and the freelist holds no more than theirs");
+
+    #  A bucket still in its window survives a sweep, count and all.
+    assert_eq(safety_verdict_tag(safety_engine_check_action(e, "busy", busy)), SV_ALLOWED, "first call");
+    assert_eq(safety_verdict_tag(safety_engine_check_action(e, "busy", busy)), SV_ALLOWED, "second call");
+    _safety_rate_sweep(e, clock_now_ns() - SAFETY_RATE_WINDOW_NS);
+    assert_eq(map_count(m), 1, "only the busy pair is left");
+    assert_eq(safety_verdict_tag(safety_engine_check_action(e, "busy", busy)), SV_RATE_LIMITED, "third call limited");
+    assert_eq(load64(e + 24), 64, "the next sweep is due at 64 buckets");
+
+    #  A key too long for the stack buffer is found again, and not leaked.
+    var long = alloc(401);
+    memset(long, 97, 400);
+    store8(long + 400, 0);
+    safety_engine_check_action(e, long, busy);
+    var live1 = fl_live_count();
+    safety_engine_check_action(e, long, busy);
+    assert_eq(fl_live_count(), live1, "a second call holds no new block");
+    #  Refused the key, a call is blocked, and the bucket is as it was.
+    var refusals = _safety_alloc_failures;
+    fl_fail_after(0);
+    var unread = safety_engine_check_action(e, long, busy);
+    fl_fail_after(0 - 1);
+    assert_eq(_safety_alloc_failures - refusals, 1, "the call stops there: a second try could replace the bucket");
+    assert_eq(streq(safety_verdict_reason(unread), "safety: allocation failed"), 1, "a key that cannot be built blocks");
+    assert_eq(safety_verdict_tag(safety_engine_check_action(e, long, busy)), SV_RATE_LIMITED, "third call limited");
+    assert_eq(fl_poison_violations(), 0, "no block was written after its free");
+    fl_poison_disable();
+    return 0;
+}
+
+fn test_rate_sweep_keeps_live_buckets() {
+    test_group("rate: a sweep frees no bucket with a call in the window");
+    var r = _safety_mk_rate_rule("r-one", "d", "", 1, SS_LOW);
+    var e = _one_policy_engine(SE_BLOCK, r);
+    var act = safety_action_new(AT_SYSTEM_COMMAND, "x");
+    assert_eq(safety_verdict_tag(safety_engine_check_action(e, "one", act)), SV_ALLOWED, "its one call a minute");
+    var agent = alloc(24);
+    memcpy(agent, "agent-", 6);
+    var i = 0;
+    while (i < 200) {
+        store8(agent + 6 + fmt_int_buf(i, agent + 6), 0);
+        safety_engine_check_action(e, agent, act);
+        i = i + 1;
+    }
+    assert_eq(map_count(load64(e + 16)), 201, "every pair called this minute is held");
+    assert_eq(load64(e + 24), 256, "swept at 64 and at 128 pairs, each time due again at twice what was left");
+    assert_eq(safety_verdict_tag(safety_engine_check_action(e, "one", act)), SV_RATE_LIMITED, "a second call is still limited");
+    return 0;
+}
+
+fn test_rate_refused_memory_blocks() {
+    test_group("rate: a bucket that cannot be allocated blocks");
+    var i = 0;
+    var reached = 0;
+    while (i < 12 && reached == 0) {
+        var e = _one_policy_engine(SE_BLOCK, _safety_mk_rate_rule("r", "d", "", 2, SS_LOW));
+        var act = safety_action_new(AT_SYSTEM_COMMAND, "x");
+        fl_fail_after(i);
+        var v = safety_engine_check_action(e, "a", act);
+        fl_fail_after(0 - 1);
+        if (safety_verdict_tag(v) == SV_ALLOWED) { reached = 1; }
+        else { assert_eq(streq(safety_verdict_reason(v), "safety: allocation failed"), 1, "blocked, and says why"); }
+        assert_eq(safety_verdict_tag(safety_engine_check_action(e, "a", act)), SV_ALLOWED, "allowed once memory is back");
+        i = i + 1;
+    }
+    assert_eq(i, 4, "the fourth try is served: key, vec, its buffer");
+
+    #  The same with 12 pairs held, where the map grows for the next one.
+    #  Whatever is refused, nothing of it stays behind.
+    fl_poison_enable();
+    var agent = alloc(24);
+    memcpy(agent, "agent-", 6);
+    reached = 0;
+    i = 0;
+    while (i < 12 && reached == 0) {
+        var live0 = fl_live_count();
+        var g = _one_policy_engine(SE_BLOCK, _safety_mk_rate_rule("r", "d", "", 2, SS_LOW));
+        var actg = safety_action_new(AT_SYSTEM_COMMAND, "x");
+        var j = 0;
+        while (j < 12) {
+            store8(agent + 6 + fmt_int_buf(j, agent + 6), 0);
+            safety_engine_check_action(g, agent, actg);
+            j = j + 1;
+        }
+        fl_fail_after(i);
+        var vg = safety_engine_check_action(g, "fresh", actg);
+        fl_fail_after(0 - 1);
+        if (safety_verdict_tag(vg) == SV_ALLOWED) { reached = 1; }
+        else { assert_eq(streq(safety_verdict_reason(vg), "safety: allocation failed"), 1, "blocked, and says why"); }
+        _safety_rate_sweep(g, clock_now_ns() + 1);
+        assert_eq(map_count(load64(g + 16)), 0, "a sweep past everything leaves nothing");
+        assert_eq(fl_live_count() - live0, 2, "but the map itself");
+        i = i + 1;
+    }
+    assert_eq(i, 5, "the fifth try is served: the map's table on top");
+    assert_eq(fl_poison_violations(), 0, "no block was written after its free");
+    fl_poison_disable();
+
+    #  A bucket that is full and cannot grow blocks too.
+    var e2 = _one_policy_engine(SE_BLOCK, _safety_mk_rate_rule("r", "d", "", 100, SS_LOW));
+    var act2 = safety_action_new(AT_SYSTEM_COMMAND, "x");
+    safety_engine_check_action(e2, "a", act2);
+    var blocked = 0;
+    i = 0;
+    fl_fail_after(0);
+    while (i < 40) {
+        var w = safety_engine_check_action(e2, "a", act2);
+        if (safety_verdict_tag(w) == SV_BLOCKED) {
+            if (streq(safety_verdict_reason(w), "safety: allocation failed") == 1) { blocked = blocked + 1; }
+        }
+        i = i + 1;
+    }
+    fl_fail_after(0 - 1);
+    assert_eq((blocked > 0 && blocked < 40), 1, "calls past its capacity are blocked, not called rate-limited");
+    assert_eq(vec_len(_t_bucket(e2, "a", vec_get(safety_policy_rules(safety_engine_get_policy(e2, "p")), 0))), 41 - blocked, "and only the served ones are recorded");
+    return 0;
+}
+
+fn test_violation_log_copies() {
+    test_group("violations: the log keeps its own copy");
+    var e = safety_engine_new();
+    var agent = _t_copy("agent-1");
+    var why = _t_copy("why");
+    var verdict = safety_verdict_blocked(why, "rule-1");
+    var v = safety_violation_new("v-1", agent, 7, "rule-1", "rm", verdict, SS_HIGH);
+    assert_eq(safety_engine_record_violation(e, v), 0, "recorded");
+    memcpy(agent, "agent-2", 8);
+    memcpy(why, "xxx", 3);
+    store64(v + 48, SS_LOW);
+    assert_eq(safety_engine_agent_score_bp(e, "agent-1"), 930, "still the first agent's, at the severity it had");
+    assert_eq(safety_engine_agent_score_bp(e, "agent-2"), 1000, "and not the second's");
+    var own = vec_get(safety_engine_violations(e), 0);
+    assert_eq(streq(safety_verdict_reason(safety_violation_verdict(own)), "why"), 1, "with the reason it had");
+    assert_eq(safety_violation_timestamp(own), 7, "and its time");
+
+    #  A verdict of each kind. RateLimited holds a number where the others
+    #  hold text, and a violation may come without a verdict.
+    var ask = _t_copy("ask");
+    var mind = _t_copy("mind");
+    safety_engine_record_violation(e, safety_violation_new("v-2", "k", 1, "r", "a", safety_verdict_requires_approval(ask, "r2"), SS_LOW));
+    safety_engine_record_violation(e, safety_violation_new("v-3", "k", 1, "r", "a", _safety_rate_limited_by(60, "r3"), SS_LOW));
+    safety_engine_record_violation(e, safety_violation_new("v-4", "k", 1, "r", "a", safety_verdict_warning(mind), SS_LOW));
+    safety_engine_record_violation(e, safety_violation_new("v-5", "k", 1, "r", "a", safety_verdict_allowed(), SS_LOW));
+    safety_engine_record_violation(e, safety_violation_new(0, "k", 1, 0, 0, 0, SS_LOW));
+    memcpy(ask, "xxx", 3);
+    memcpy(mind, "xxxx", 4);
+    var vs = safety_engine_violations_for_agent(e, "k");
+    assert_eq(vec_len(vs), 5, "five more");
+    var a = safety_violation_verdict(vec_get(vs, 0));
+    assert_eq(safety_verdict_tag(a), SV_REQUIRES_APPROVAL, "approval");
+    assert_eq(streq(safety_verdict_reason(a), "ask"), 1, "its reason");
+    assert_eq(streq(safety_verdict_rule_id(a), "r2"), 1, "its rule");
+    var l = safety_violation_verdict(vec_get(vs, 1));
+    assert_eq(safety_verdict_tag(l), SV_RATE_LIMITED, "rate limited");
+    assert_eq(safety_verdict_reason(l), 60, "its number of seconds");
+    assert_eq(streq(safety_verdict_rule_id(l), "r3"), 1, "its rule");
+    assert_eq(streq(safety_verdict_reason(safety_violation_verdict(vec_get(vs, 2))), "mind"), 1, "a warning's text");
+    assert_eq(safety_verdict_tag(safety_violation_verdict(vec_get(vs, 3))), SV_ALLOWED, "allowed");
+    var bare = vec_get(vs, 4);
+    assert_eq(safety_violation_id(bare) + safety_violation_rule_id(bare) + safety_violation_action(bare)
+            + safety_violation_verdict(bare), 0, "what was null stays null");
+    return 0;
+}
+
+fn test_violation_log_refused() {
+    test_group("violations: one that cannot be recorded is reported");
+    var e = safety_engine_new();
+    var long = alloc(4001);
+    memset(long, 97, 4000);
+    store8(long + 4000, 0);
+    var v = safety_violation_new("v", "agent-1", 1, "r", long, safety_verdict_blocked(long, "r"), SS_CRITICAL);
+    var u = safety_violation_new("v", long, 1, "r", "a", 0, SS_CRITICAL);
+    var saved = ALLOC_MAX;
+    ALLOC_MAX = 3000;                      #  4000-byte copies fail; small ones still succeed
+    var rv = safety_engine_record_violation(e, v);
+    var ru = safety_engine_record_violation(e, u);
+    ALLOC_MAX = saved;
+    assert_eq(rv, 0, "a text that cannot be copied does not lose the violation");
+    var own = vec_get(safety_engine_violations(e), 0);
+    assert_eq(streq(safety_violation_action(own), "<unrecorded>"), 1, "it reads <unrecorded>");
+    assert_eq(streq(safety_verdict_reason(safety_violation_verdict(own)), "<unrecorded>"), 1, "in the verdict too");
+    assert_eq(safety_engine_agent_score_bp(e, "agent-1"), 900, "and it counts");
+    assert_eq(ru, 0 - 1, "without its agent id it is refused");
+    assert_eq(safety_engine_record_violation(e, 0), 0 - 1, "and so is a null one");
+    assert_eq(vec_len(safety_engine_violations(e)), 1, "neither is in the log");
+    #  One that never had an agent is kept, and counts against nobody.
+    assert_eq(safety_engine_record_violation(e, safety_violation_new("v", 0, 1, "r", "a", 0, SS_CRITICAL)), 0, "one with no agent is recorded");
+    assert_eq(vec_len(safety_engine_violations(e)), 2, "and is in the log");
+    return 0;
+}
+
+fn test_scope_safety_state() {
+    test_group("scope: safety state outlives the host's arena");
+    var r = _safety_mk_rate_rule("r", "d", "", 2, SS_LOW);
+    var e = safety_engine_new();
+    var policies = vec_new();
+    var i = 0;
+    while (i < 20) {
+        var p = safety_policy_new("p", "p", SE_BLOCK, i);
+        if (i == 0) { safety_policy_add_rule(p, r); }
+        vec_push(policies, p);
+        i = i + 1;
+    }
+    var b = safety_circuit_breaker_new(20, 60, 60);
+    _t_host_call();
+    i = 0;
+    while (i < 20) {
+        safety_engine_add_policy(e, vec_get(policies, i));
+        safety_policy_add_rule(vec_get(policies, 1), r);
+        #  Made while the call is answered, so all of it is in the arena.
+        safety_engine_record_violation(e, safety_violation_new(_t_copy("v"), _t_copy("agent-1"), 1,
+            _t_copy("rule-1"), _t_copy("rm"), safety_verdict_blocked(_t_copy("why"), _t_copy("rule-2")), SS_LOW));
+        safety_circuit_breaker_record_violation(b);
+        i = i + 1;
+    }
+    _t_host_done();
+    assert_eq(safety_policy_priority(vec_get(safety_engine_policies(e), 19)), 0, "the policy list grew outside");
+    assert_eq(vec_get(safety_policy_rules(vec_get(policies, 1)), 0) == r, 1, "and a policy's rule list");
+    assert_eq(vec_len(safety_engine_violations_for_agent(e, "agent-1")), 20, "and the violation log, every entry its agent's");
+    assert_eq(safety_engine_agent_score_bp(e, "agent-1"), 800, "whose score they lower");
+    var own = vec_get(safety_engine_violations(e), 0);
+    assert_eq(streq(safety_violation_id(own), "v"), 1, "an entry's id");
+    assert_eq(streq(safety_violation_rule_id(own), "rule-1"), 1, "its rule");
+    assert_eq(streq(safety_violation_action(own), "rm"), 1, "its action");
+    var ov = safety_violation_verdict(own);
+    assert_eq(safety_verdict_tag(ov), SV_BLOCKED, "its verdict");
+    assert_eq(streq(safety_verdict_reason(ov), "why"), 1, "with the reason");
+    assert_eq(streq(safety_verdict_rule_id(ov), "rule-2"), 1, "and the rule");
+    var age = clock_now_ns() - vec_get(load64(b + 40), 0);
+    assert_eq((age >= 0 && age < SAFETY_RATE_WINDOW_NS), 1, "and the breaker's window, whose first entry is this minute's");
+    var limited = 0;
+    i = 0;
+    while (i < 3) {
+        _t_host_call();
+        limited = safety_verdict_tag(safety_engine_check_action(e, "agent-1", safety_action_new(AT_SYSTEM_COMMAND, "x")));
+        _t_host_done();
+        i = i + 1;
+    }
+    assert_eq(limited, SV_RATE_LIMITED, "three calls in three scopes share a rate bucket");
+    return 0;
+}
+
+#  Runs last: alloc_reset ends every block the tests above made.
+fn test_reset_keeps_safety_tables() {
+    test_group("reset: the fold table and the fixed failure answers outlive alloc_reset");
+    injection_detector_check("\xd0\xb0");           #  all of them in use
+    _t_host = 0;
+    var span = alloc_used();
+    alloc_reset();
+    memset(alloc(span), 0x41, span);                  #  every block of this run, written over
+    assert_eq(streq(injection_normalize("\xd0\xb0\xd0\xb1"), "a\xd0\xb1"), 1, "Cyrillic a folds, be does not");
+    var long = alloc(4001);
+    memset(long, 97, 4000);
+    store8(long + 4000, 0);
+    var e = safety_engine_new();
+    safety_engine_add_policy(e, safety_policy_new("p", "p", SE_BLOCK, 1));
+    var saved = ALLOC_MAX;
+    ALLOC_MAX = 3000;
+    var ir = injection_detector_check(long);
+    ALLOC_MAX = saved;
+    assert_eq(injection_result_safe(ir), 0, "a refused check is unsafe");
+    assert_eq(injection_result_confidence(ir), 1000, "at full confidence");
+    assert_eq(streq(vec_get(injection_result_patterns(ir), 0), "allocation_failed"), 1, "and names the pattern");
+    assert_eq(safety_verdict_tag(_safety_oom_blocked()), SV_BLOCKED, "the failure verdict blocks");
+    assert_eq(streq(safety_verdict_reason(_safety_oom_blocked()), "safety: allocation failed"), 1, "and says why");
+    assert_eq(_safety_verdict_is_hard(_safety_oom_blocked()), 1, "whatever the enforcement");
+    return 0;
+}
+
 fn main() {
     alloc_init();
     test_severity_weights();
@@ -875,6 +1201,13 @@ fn main() {
     test_injection_confusables();
     test_output_validation();
     test_alloc_failure_blocks();
+    test_rate_idle_buckets_evicted();
+    test_rate_sweep_keeps_live_buckets();
+    test_rate_refused_memory_blocks();
+    test_violation_log_copies();
+    test_violation_log_refused();
+    test_scope_safety_state();
+    test_reset_keeps_safety_tables();
     return assert_summary();
 }
 

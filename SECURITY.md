@@ -8,21 +8,24 @@ tamper-proof audit logging via libro hash chains.
 
 The primary security-relevant surface areas are:
 
-- **Injection detection** — regex-based scanning for SQL, shell, template
-  injection and path traversal in tool parameters.
+- **Injection detection** — scanning for SQL, shell and template injection and
+  path traversal in tool parameters.
 - **Policy enforcement** — per-agent ACLs with glob matching; deny-wins
   semantics.
 - **Audit integrity** — libro cryptographic hash chain for tamper detection.
-- **Concurrency safety** — concurrent access to rate limiter, pattern analyzer,
-  and audit logger via `DashMap`, `RwLock`, and `Mutex`.
+- **Memory** — Cyrius has no `unsafe` boundary, so every module handles raw
+  pointers.
 - **Serialisation boundaries** — TOML policy parsing, JSON parameter scanning.
+
+What t-ron trusts, what it does not, and where it stops is in the
+[threat model](docs/development/threat-model.md).
 
 ## Supported Versions
 
 | Version | Supported |
 | ------- | --------- |
-| 0.22.x  | Yes       |
-| < 0.22  | No        |
+| 2.2.x   | Yes       |
+| < 2.2   | No        |
 
 ## Reporting a Vulnerability
 
@@ -38,13 +41,17 @@ responsibly:
 
 ## Security Design
 
-- No `unsafe` code in the library.
-- All public types are `Send + Sync` (enforced by usage in async contexts).
 - Default deny posture — unknown agents and tools are blocked unless explicitly
   allowed.
 - Deny-wins semantics — a deny pattern always overrides a matching allow.
-- Payload scanner uses the `regex` crate which guarantees linear-time matching
-  (no ReDoS).
+- Fail closed — a check that cannot read its input, or is refused memory for it,
+  denies. Pattern analysis and cross-agent correlation, which never deny, flag. A
+  process whose heap is exhausted may stop instead.
+- The scanner is written by hand and has no regular expressions, so no pattern
+  can backtrack.
 - Audit chain uses libro's SHA-256 hash linking with length-prefixed fields
   and canonical JSON for deterministic, tamper-evident logging.
-- `cargo-deny` enforces license allowlist and denies unknown registries.
+- t-ron is single-threaded: drive it from one thread
+  ([overview](docs/architecture/overview.md#concurrency)).
+- Every dependency is pinned by tag, commit and file hash in `cyrius.lock`, and
+  CI refuses any difference.

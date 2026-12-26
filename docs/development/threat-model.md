@@ -1,7 +1,7 @@
 # Threat Model
 
 What t-ron defends, what it trusts, and where it stops. Current for
-t-ron 2.2.4. The audit behind it is
+t-ron 2.2.6. The audit behind it is
 [docs/audit/2026-11-03.md](../audit/2026-11-03.md).
 
 ## Trust boundaries
@@ -58,7 +58,11 @@ It **does not trust**:
 | Audit log | Chain tampering | libro's SHA-256 hash chain; `audit_verify_chain` detects any modification |
 | Encrypted export | Tampering | Encrypt-then-sign; verify before decrypt; constant-time signature compare |
 | Encrypted export | Nonce reuse | Pass a 0 nonce and t-ron draws one; a caller-supplied nonce must be unique per key |
-| MCP tools | `tron_policy` loading arbitrary policy | Gated by the policy ACL like any tool; refused outright in signed mode |
+| MCP tools | `tron_policy` loading arbitrary policy | Gated by the policy ACL like any tool; refused outright in signed mode. An agent whose allow list covers `tron_policy` (`tron_*`, or `*`) can replace the whole policy: deny it by name where that is not wanted. Before 2.2.6 the tool could not load a policy sent as JSON |
+| Every module | A host that runs a call in an allocation scope of its own, takes the memory back, and so frees state a later call reads | State that outlives a call is static, on the freelist, or kept out of the host's scope, and strings handed in with a grant or a violation are copied (2.2.6). `alloc_reset` still ends everything a host built, the TRon included |
+| Policy engine, safety violation log | The host reuses the buffer an agent id, pattern or violation came from, and a denial stops applying or a score reads clean | Both keep their own copies (2.2.6) |
+| MCP tools | A client that spells an `agent_id` with JSON escapes (`team\/web`) and is told the agent is clean | `tron_risk` and `tron_audit` decode it (2.2.6) |
+| Audit log | The host reuses its `agent_id` buffer after the call, changing an entry already hashed | The entry names t-ron's own copy (2.2.6) |
 | Safety injection detector | Phrases split or disguised: invisible characters, odd spaces, lookalike letters | Normalised before matching: invisible characters dropped, space runs collapsed (2.2.3), and 59 Cyrillic, Greek and Latin-extension lookalikes plus the fullwidth letters folded to ASCII (2.2.4) |
 | Safety output validation | Output that is not well-formed UTF-8 | `require_utf8` blocks it (2.2.4; off by default) |
 | LLM scan | A hostile or hung hoosh | Replies are unescaped and parsed strictly; failures are not read as clean; sockets are closed and timed out (2.2.3) |
@@ -70,13 +74,31 @@ It **does not trust**:
   sensitive calls with benign ones, or keeping distinct tools under the
   threshold, avoids them; calls denied earlier in the pipeline are never
   recorded. A time-decayed redesign is on the roadmap.
-- **Per-agent state is unbounded** in the pattern analyzer and the
-  correlation detector; an agent allowed to rotate IDs grows it and resets
-  its own history.
-- **Allocation is never freed.** The default allocator is a bump; every
-  `tron_check` allocates about a kilobyte (the libro entry is most of it)
-  that a long-running process keeps. Plan restarts, or an arena, for very
-  long uptimes.
+- **Per-agent state is unbounded** in the pattern analyzer; an agent
+  allowed to rotate IDs grows it and resets its own history. The
+  correlation detector and the safety rate buckets forget what has
+  expired, so they follow the calls inside their windows (2.2.6).
+- **Correlation goes by the call's timestamp.** When that goes back (the
+  system clock is set back, or a `tron_check` caller passes an older time),
+  records the detector has already forgotten are not counted, and an alert
+  can be missed.
+- **Every verdict stays in memory** as an entry of the audit chain, about
+  0.7 KB, for the life of the process. If the host runs the call in an
+  allocation scope
+  ([integration guide](../guides/integration.md#giving-a-calls-memory-back)),
+  the rest of what it allocates is given back, apart from what t-ron holds
+  for later calls (a new agent's history, a new rate bucket) and what a
+  policy load leaves (next item). Otherwise it stays too: 1.5 to 2.2 KB for
+  a call with a short argument, more for a longer one. Plan restarts for
+  very long uptimes.
+- **A policy load keeps all it allocates, also when the policy is
+  refused.** The loader parses on the process heap, outside any allocation
+  scope of the host's, and nothing frees the temporaries, a half-built
+  policy, or the policy a new one replaces. The amount grows with the text:
+  `tron_policy` calls of 60 KB that name 3,395 agents and then fail to
+  parse kept 1.6 MB each. An agent allowed to call `tron_policy` can repeat
+  that. Deny the tool by name, or run in signed mode, which refuses the
+  call before the policy is parsed.
 - **The export envelope is not a full AEAD**: the symmetric key is not
   bound, the signature has no domain separation, and old envelopes
   replay ([ADR-005](../architecture/adr-005-chacha20-ed25519-aead.md)).
@@ -90,10 +112,14 @@ It **does not trust**:
 
 Cyrius has no `unsafe` boundary: every module works with raw pointers.
 t-ron's discipline is the one CLAUDE.md sets: size every buffer from what
-it will hold, check every allocation that is written to, and fail closed.
+it will hold, check every allocation that is written to, fail closed, and
+keep nothing a later call reads in memory the host can take back.
 Since 2.2.4 every input-sized buffer in `src/` meets the second rule; the
-fixed-size constructors (a verdict, an event) fail only when the process
-is out of memory and are not checked.
+fixed-size constructors (a verdict, an event) are not checked. On the
+process heap they fail only when the process is out of memory; in a host's
+arena they fail when it is full, so a host's arena has to be one that grows
+([integration guide](../guides/integration.md#giving-a-calls-memory-back)).
+The test suites' scope tests hold the fourth.
 CI enforces two parts of it mechanically (no raw `syscall(`, no
 literal-size buffer fed by `strlen`).
 

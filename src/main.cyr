@@ -26,10 +26,9 @@ include "lib/sakshi.cyr"
 # libro's canonical-JSON hashing does.
 include "lib/bayan.cyr"
 include "lib/net.cyr"
-# atomic / thread / thread_local before sigil: its hash path takes a
-# per-thread scratch bank (`cbank()` -> `thread_local_get`), and its batch
-# verify spawns threads; `thread` builds on `atomic`. Without them the
-# SHA-256 in libro's `chain_append` traps with SIGILL at run time.
+# atomic / thread / thread_local before sigil: it finds a thread's open
+# Poly1305 stream through a thread-local slot, and its batch verify spawns
+# threads; `thread` builds on `atomic`.
 include "lib/atomic.cyr"
 include "lib/thread.cyr"
 include "lib/thread_local.cyr"
@@ -38,7 +37,7 @@ include "lib/thread_local.cyr"
 include "lib/ct.cyr"
 include "lib/keccak.cyr"
 include "lib/random.cyr"
-# process before sigil: sigil's agnosys helpers call exec_capture.
+# process before sigil: its agnosys helpers start programs.
 include "lib/process.cyr"
 # sigil, the full dist/sigil.cyr bundle (cyrius.cyml deps.sigil): only it
 # carries the verify_data() src/signing.cyr calls.

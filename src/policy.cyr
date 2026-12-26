@@ -4,9 +4,11 @@
 #
 #  Agents live in a hashmap keyed by null-terminated C string agent_id,
 #  each mapping to a heap-allocated AgentPolicy. Tool patterns are
-#  null-terminated C strings stored in plain i64 vecs. The Rust version
-#  uses a parking-lot RwLock; here the engine is single-owner (the
-#  calling TRon object is what gets protected if concurrency is needed
+#  null-terminated C strings stored in plain i64 vecs. The engine keeps its
+#  own copy of every agent id and pattern: a host may hand it strings of the
+#  request it is answering, and take those back with the call's memory. The
+#  Rust version uses a parking-lot RwLock; here the engine is single-owner
+#  (the calling TRon object is what gets protected if concurrency is needed
 #  via thread.cyr mutex at a higher layer).
 
 #  ============================================================
@@ -44,15 +46,26 @@ fn agent_policy_allow(p)     { return load64(p); }
 fn agent_policy_deny(p)      { return load64(p + 8); }
 fn agent_policy_rate_cpm(p)  { return load64(p + 16); }
 
-fn agent_policy_add_allow(p, pattern) {
-    vec_push(load64(p), pattern);
+#  The engine's own copy of `s`; 0 for a null `s` or when it cannot be
+#  allocated.
+fn _policy_own(s) {
+    if (s == 0) { return 0; }
+    return _dup_cstr(s, 0, strlen(s));
+}
+
+#  Append a copy of `pattern` to `list`. Returns 0, or -1 with nothing added
+#  when there is no pattern or no room for its copy.
+fn _policy_add_pattern(list, pattern) {
+    var k = _tron_keep_begin();
+    var own = _policy_own(pattern);
+    if (own != 0) { vec_push(list, own); }
+    _tron_keep_end(k);
+    if (own == 0) { return 0 - 1; }
     return 0;
 }
 
-fn agent_policy_add_deny(p, pattern) {
-    vec_push(load64(p + 8), pattern);
-    return 0;
-}
+fn agent_policy_add_allow(p, pattern) { return _policy_add_pattern(load64(p), pattern); }
+fn agent_policy_add_deny(p, pattern)  { return _policy_add_pattern(load64(p + 8), pattern); }
 
 fn agent_policy_set_rate(p, cpm) {
     store64(p + 16, cpm);
@@ -73,21 +86,37 @@ fn tron_policy_engine_new() {
 
 fn policy_engine_agents(e) { return load64(e); }
 
-#  Drop all agents (used by load_toml before reparse).
+#  Drop all agents.
 fn policy_engine_clear(e) {
+    var k = _tron_keep_begin();
     store64(e, map_new());
+    _tron_keep_end(k);
     return 0;
 }
 
-#  Look up an agent's policy, or create an empty one if missing.
+#  The policy held under `own`, made empty when there is none. The map keeps
+#  the pointer, so `own` is already the engine's.
+fn _policy_agent(e, own) {
+    var m = load64(e);
+    var p = map_get(m, own);
+    if (p == 0) {
+        p = tron_agent_policy_new();
+        map_set(m, own, p);
+    }
+    return p;
+}
+
+#  Look up an agent's policy, or create an empty one, under a copy of the
+#  id, if missing. Returns 0 when the copy cannot be allocated.
 #  One lookup: map_get returns 0 for a missing key, and a stored policy
 #  is never 0.
 fn policy_get_or_create(e, agent_id) {
-    var m = load64(e);
-    var p = map_get(m, agent_id);
+    var p = map_get(load64(e), agent_id);
     if (p != 0) { return p; }
-    p = tron_agent_policy_new();
-    map_set(m, agent_id, p);
+    var k = _tron_keep_begin();
+    var own = _policy_own(agent_id);
+    if (own != 0) { p = _policy_agent(e, own); }
+    _tron_keep_end(k);
     return p;
 }
 
@@ -96,17 +125,24 @@ fn policy_get(e, agent_id) {
     return map_get(load64(e), agent_id);
 }
 
-fn policy_grant(e, agent_id, pattern) {
-    var p = policy_get_or_create(e, agent_id);
-    agent_policy_add_allow(p, pattern);
+#  Add a pattern to the list at byte `at` of the agent's policy. The pattern
+#  is copied before the agent is made: refused, it leaves an unknown agent
+#  unknown.
+fn _policy_add(e, agent_id, at, pattern) {
+    var k = _tron_keep_begin();
+    var p = 0;
+    var own = _policy_own(pattern);
+    if (own != 0) { p = policy_get_or_create(e, agent_id); }
+    if (p != 0)   { vec_push(load64(p + at), own); }
+    _tron_keep_end(k);
+    if (p == 0) { return 0 - 1; }
     return 0;
 }
 
-fn policy_revoke(e, agent_id, pattern) {
-    var p = policy_get_or_create(e, agent_id);
-    agent_policy_add_deny(p, pattern);
-    return 0;
-}
+#  Allow, or deny, `agent_id` the tools that match `pattern`. Both strings are
+#  copied. Returns 0, or -1 with nothing changed when they cannot be.
+fn policy_grant(e, agent_id, pattern)  { return _policy_add(e, agent_id, 0, pattern); }
+fn policy_revoke(e, agent_id, pattern) { return _policy_add(e, agent_id, 8, pattern); }
 
 #  Walk a C-string vec and return 1 if any pattern matches tool_name.
 fn _policy_any_matches(patterns, tool_name) {
@@ -340,6 +376,13 @@ fn _section_result(new_i, is_agent, rate_flag, name) {
 #  what a truncate-then-write deploy looks like halfway. Returns
 #  TRON_ERR_NONE, or TRON_ERR_POLICY_CONFIG.
 fn policy_load_toml(e, src) {
+    var k = _tron_keep_begin();
+    var rc = _policy_load_toml(e, src);
+    _tron_keep_end(k);
+    return rc;
+}
+
+fn _policy_load_toml(e, src) {
     if (src == 0) { return TRON_ERR_POLICY_CONFIG; }
     var n = strlen(src);
     var fresh = tron_policy_engine_new();
@@ -360,7 +403,7 @@ fn policy_load_toml(e, src) {
             var sr = _parse_section(src, i, n);
             i = load64(sr);
             if (i < 0) { return TRON_ERR_POLICY_CONFIG; }
-            cur_agent = policy_get_or_create(fresh, load64(sr + 24));
+            cur_agent = _policy_agent(fresh, load64(sr + 24));
             in_rate   = load64(sr + 16);
             agents = agents + 1;
         }

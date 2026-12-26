@@ -8,6 +8,32 @@
 #  serialization lives alongside in serialize helpers.
 
 #  ============================================================
+#  Allocation scopes  --  what a call leaves for later calls
+#  ============================================================
+#
+#  A host may send alloc() to an arena of its own around a call
+#  (alloc_push / alloc_pop) and take the arena back once the call is
+#  answered. The answer (a verdict, its reason, a response) is the host's to
+#  take back. What a later call reads is not: rate buckets, histories, the
+#  loaded policy, the audit events and the libro entry. Code that makes or
+#  grows that state runs between these two, which send alloc() to the
+#  process heap meanwhile. State that is given back again (the correlation
+#  windows, the safety rate buckets) is on the freelist instead.
+#
+#  _tron_keep_end takes what _tron_keep_begin returned: alloc_push refuses
+#  once a thread has started, and then nothing is routed and there is
+#  nothing to close. It also refuses at 16 open scopes, so a host nests at
+#  most 14 of its own (t-ron opens two).
+fn _tron_keep_begin() {
+    return alloc_push(default_alloc());
+}
+
+fn _tron_keep_end(k) {
+    if (k == 0) { alloc_pop(); }
+    return 0;
+}
+
+#  ============================================================
 #  DenyCode  --  enum of denial reasons
 #  ============================================================
 
@@ -114,18 +140,17 @@ fn verdict_kind_as_str(k) {
 #    +24  _rsv    i64      reserved for future fields
 
 #  Allow carries no fields, so every call shares one verdict instead of
-#  allocating 32 bytes on the hot path. Verdicts are never mutated after
-#  construction.
-var _verdict_allow_g = 0;
+#  allocating 32 bytes on the hot path. It is static: a block made once on
+#  the heap would be gone after the host's alloc_reset, or after the scope
+#  of the call that made it. Verdicts are never mutated after construction.
+var _verdict_allow_g[4];
 
 fn verdict_allow() {
-    if (_verdict_allow_g != 0) { return _verdict_allow_g; }
-    var v = alloc(32);
+    var v = &_verdict_allow_g;
     store64(v,      VK_ALLOW);
     store64(v + 8,  0);
     store64(v + 16, 0);
     store64(v + 24, 0);
-    _verdict_allow_g = v;
     return v;
 }
 

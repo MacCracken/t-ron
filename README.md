@@ -4,10 +4,17 @@
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![Language: Cyrius](https://img.shields.io/badge/Language-Cyrius-brightgreen.svg)](https://github.com/MacCracken/cyrius)
-[![Version: 2.2.5](https://img.shields.io/badge/Version-2.2.5-informational.svg)](VERSION)
+[![Version: 2.2.6](https://img.shields.io/badge/Version-2.2.6-informational.svg)](VERSION)
 
 T-Ron is a [Cyrius](https://github.com/MacCracken/cyrius) security-middleware module set that sits between [bote](https://github.com/MacCracken/bote) (MCP protocol layer) and tool handlers, enforcing per-agent permissions, rate limiting, payload scanning, anomaly detection, and auditing every verdict to a tamper-proof [libro](https://github.com/MacCracken/libro) hash chain. Named after Tron, the security program that fights the Master Control Program.
 
+> **2.2.6 — cyrius 6.7.24, and memory a host can take back.** A host may run a call inside its own allocation scope and
+> free what the call made. Before, the next call answered wrong or crashed: with an arena around each call, a shell
+> injection was allowed on the second. The correlation detector and the safety engine's rate buckets now forget what has
+> expired. Two repairs to know about: the audit chain failed to verify once a host reused its `agent_id` buffer, and
+> `tron_policy` refused every policy a JSON client sent it. **It accepts them now**: deny it by name for any agent that
+> must not replace the policy. Consumers need cyrius 6.7.21 or later. See the [CHANGELOG](CHANGELOG.md).
+>
 > **2.2.5 — bote-core 3.8.15, and t-ron now links beside nein.** Two internal constructors are renamed
 > (`tron_agent_policy_new`, `tron_policy_engine_new`), because they collided with nein's in one global scope. No
 > behaviour changes. See the [CHANGELOG](CHANGELOG.md).
@@ -37,10 +44,13 @@ controlled comparison.
 | `tron_check` (full pipeline) | 2.4 µs | 52 µs | **17.3 µs** | 7× slower (was 22×) |
 | Throughput per thread | ~ 415 k checks/sec | ~ 19 k checks/sec | **~ 58 k checks/sec** | Still far above real-world MCP load |
 
-**The binary is 684 KB at 2.2.3, down from 2.28 MB at 2.2.0, with
+**The binary was 684 KB at 2.2.3, down from 2.28 MB at 2.2.0, with
 nothing removed from t-ron.** cyrius 6.7.18 deletes the dead code that
 earlier toolchains only NOPed in place (1.99 MB of it in this build).
-t-ron still pins the **full** `dist/sigil.cyr` bundle rather than
+It is a smoke test that calls none of the library, and cyrius 6.7.24
+deletes the rest as well: 28 KB at 2.2.6. A program that does use t-ron
+(the integration guide's: the gate, signed policies, SIGHUP reload) is
+528 KB. t-ron still pins the **full** `dist/sigil.cyr` bundle rather than
 inheriting libro's thin sigil sub-bundles: only the full bundle carries
 the `verify_data()` that policy signing uses, and the pin makes it
 t-ron's declared dependency rather than whatever another dep's sidecar
@@ -77,22 +87,11 @@ for the full module map.
 
 ## Quick Start
 
+In a project whose `cyrius.cyml` has the `[deps.t-ron]` block of
+[`DEPS-PATTERN.md`](DEPS-PATTERN.md):
+
 ```cyrius
-include "lib/string.cyr"
-include "lib/alloc.cyr"
-include "lib/tagged.cyr"
-include "lib/hashmap.cyr"
-include "lib/fnptr.cyr"
-include "lib/chrono.cyr"
-
-# libro + bote modules (auto-vendored via cyrius.cyml)
-include "lib/libro.cyr"           # single dist bundle (#derive accessors)
-include "lib/bote-core.cyr"       # opt-in transport-free profile
-
-# t-ron
-include "src/tron.cyr"
-include "src/middleware.cyr"
-include "src/tools.cyr"
+include "lib/t-ron.cyr"           # libro, bote-core and sigil come with it
 
 fn main() {
     alloc_init();
@@ -100,17 +99,18 @@ fn main() {
     # Build a TRon with deny-by-default and scan/pattern enabled.
     var tron = tron_new(tron_config_default());
 
-    # Load per-agent ACLs from TOML.
-    tron_load_policy(tron,
-        "[agent.\"web-agent\"]\n"
-        "allow = [\"tarang_*\", \"rasa_*\"]\n"
+    # Load per-agent ACLs from TOML. A policy that does not parse is refused.
+    var rc = tron_load_policy(tron,
+        "[agent.\"web-agent\"]\n" +
+        "allow = [\"tarang_*\", \"rasa_*\"]\n" +
         "deny  = [\"aegis_*\", \"phylax_*\"]\n");
+    if (rc != TRON_ERR_NONE) { return 1; }
 
     # Register t-ron's tool definitions alongside your app tools.
-    var reg = registry_new();
+    var reg = tool_registry_new();
     var defs = tron_tool_defs();
     for (var i = 0; i < vec_len(defs); i = i + 1) {
-        registry_register(reg, vec_get(defs, i));
+        if (registry_register(reg, vec_get(defs, i)) != 0) { return 1; }
     }
     # ... registry_register(reg, your app tool defs) ...
 
@@ -125,17 +125,21 @@ fn main() {
     # var response = security_gate_dispatch(gate, request, "web-agent");
     return 0;
 }
+
+var exit_code = main();
+sys_exit(exit_code);
 ```
 
-Build and run:
+Build and test t-ron itself:
 
 ```sh
 cyrius deps                              # resolve deps from cyrius.cyml
-cyrius build src/main.cyr build/t-ron    # compile (689 KB static x86_64 ELF)
-cyrius test tests/t-ron.tcyr             # 407 assertions
-cyrius test tests/t-ron-crypto.tcyr      # 64 assertions (signing, signal, crypto, export)
-cyrius test tests/t-ron-safety.tcyr      # 239 assertions (safety engine)
-cyrius test tests/t-ron-detect.tcyr      # 192 assertions (scanner, pattern, correlation, LLM scan)
+cyrius build src/main.cyr build/t-ron    # compile the smoke binary (28 KB with CYRIUS_DCE=1)
+cyrius test tests/t-ron.tcyr             # 542 assertions
+cyrius test tests/t-ron-crypto.tcyr      # 73 assertions (signing, signal, crypto, export)
+cyrius test tests/t-ron-safety.tcyr      # 324 assertions (safety engine)
+cyrius test tests/t-ron-detect.tcyr      # 277 assertions (scanner, pattern, correlation, LLM scan)
+cyrius fuzz --poison                     # generated input, freed memory filled
 cyrius bench tests/t-ron.bcyr            # 6 benchmarks (pipeline + safety injection check)
 ```
 
@@ -155,7 +159,7 @@ demos in [`docs/examples/`](docs/examples/).
 - **Encrypted export** — `audit_export_encrypted` uses ChaCha20 + Ed25519 AEAD (RFC 7539 ChaCha20; Ed25519 via sigil's constant-time impl replaces Poly1305). Wire format: `nonce(12) ‖ sig(64) ‖ ciphertext(N)`.
 - **Policy signing** — `PolicyVerifier` holds trusted Ed25519 keys; `.sig` files alongside policy TOML; `tron_verify_and_load_policy` gates the existing load path.
 - **SIGHUP hot-reload** — non-blocking `signalfd` + `sighup_drain_and_reload(fd, tron)` integrated into any event loop.
-- **LLM-assisted scan** — optional `llm_scan` module targets hoosh's HTTP `/infer` endpoint for deeper semantic classification.
+- **LLM-assisted scan** — optional `llm_scan` module posts a payload to a local model gateway's `/infer` endpoint for semantic classification. ⚠ hoosh has no such endpoint, so against hoosh every scan is an error (never a clean result); it is on the [roadmap](docs/development/roadmap.md).
 - **AI safety submodule** — 6-pattern prompt-injection detector (Unicode-normalized), per-agent circuit breaker (Closed→Open→HalfOpen), 7 rule types (ForbiddenAction, RequireApproval, RateLimit, ContentFilter, ScopeRestriction, EscalationRequired, ResourceLimit, OutputValidation), 5 default AGNOS policies.
 - **MCP tools** — `tron_status`, `tron_risk`, `tron_audit`, `tron_policy` registered as bote tool handlers for the T.Ron personality
 - **Default deny** — unknown agents and tools are denied by default (each configurable to allow, deny, or flag)
@@ -192,26 +196,27 @@ bote.
 
 ## Benchmarks
 
-Cyrius 6.7.18, x86_64, 2026-11-04, t-ron 2.2.4 (see
-[`bench-history.csv`](bench-history.csv) for full history and
+Cyrius 6.7.24, x86_64, December 2026, t-ron 2.2.6: the smallest average and
+the smallest sample of 80 runs on one core. See
+[`bench-history.csv`](bench-history.csv) for earlier releases and
 [`docs/benchmarks-rust-v-cyrius.md`](docs/benchmarks-rust-v-cyrius.md)
-for the side-by-side):
+for the side-by-side.
 
 | Operation | Avg | Min | Iters |
 |---|---|---|---|
-| `policy_check` | **213 ns** | 211 ns | 100 000 |
-| `scanner_clean_text` | **394 ns** | 388 ns | 100 000 |
-| `scanner_sql_detect` | **368 ns** | 362 ns | 100 000 |
-| `audit_log` (ring buffer + libro chain + SHA-256) | 10.6 µs | 10.4 µs | 1 000 |
-| `tron_check_allow` (full pipeline) | **17.5 µs** | 15.9 µs | 1 000 |
-| `safety_injection_check` (117-byte clean prompt) | 26.7 µs | 26.2 µs | 10 000 |
+| `policy_check` | **118 ns** | 115 ns | 100 000 |
+| `scanner_clean_text` | **272 ns** | 259 ns | 100 000 |
+| `scanner_sql_detect` | **270 ns** | 259 ns | 100 000 |
+| `audit_log` (ring buffer + libro chain + SHA-256) | 5.87 µs | 5.70 µs | 1 000 |
+| `tron_check_allow` (full pipeline) | **8.88 µs** | 7.83 µs | 1 000 |
+| `safety_injection_check` (117-byte clean prompt) | 17.3 µs | 16.5 µs | 10 000 |
 
-Measured with the box under load (load average about 4). Against a
-**same-session** 2.2.3 baseline (three interleaved rounds each, both on
-bote-core 3.8.9) every bench is within ±2 % except `policy_check`
-(+4 %), whose code did not change — see the 2.2.4 CHANGELOG entry. The
-2.2.3 release made the scanner **−89 %** faster on clean text and
-**−68 %** on a SQL payload.
+Measured with the box under load (load average about 15), so no row was
+added to the history. In the same interleaved session t-ron 2.2.5 on cyrius
+6.7.18 took 1.7 to 2.1 times as long on every bench. The gain is the
+compiler's and the dependencies' — see the 2.2.6 CHANGELOG entry. The 2.2.3
+release made the scanner **−89 %** faster on clean text and **−68 %** on a
+SQL payload.
 
 ⚠️ Do not compare these absolutes against rows recorded on other
 dates — this box's speed drifts between sessions, so only
@@ -233,7 +238,8 @@ the full roadmap. Highlights:
   `cyrius deps --locked`; 2.2.1 fixed the tool handlers' buffer
   overrun; 2.2.2 was a quick-item bundle; **2.2.3 was the P(-1)
   audit** ([report](docs/audit/2026-11-03.md)); 2.2.4 moved bote-core
-  to 3.8.9 and closed four of the audit's five patch-sized follow-ups.
+  to 3.8.9 and closed four of the audit's five patch-sized follow-ups;
+  2.2.6 moved to cyrius 6.7.24 and closed most of the fifth.
 - **2.3.x onward — one feature line per minor**: MCP tool titles and
   output schemas, and claims-based authorization (2.3.x); daimon
   alerts, agnoshi intents and the aethersafha dashboard (2.4.x);
@@ -244,11 +250,11 @@ the full roadmap. Highlights:
 
 | Source | Relevance | Location |
 |---|---|---|
-| [bote](https://github.com/MacCracken/bote) | MCP protocol layer — t-ron wraps its Dispatcher via SecurityGate | `../bote` (tag 3.8.15, `dist/bote-core.cyr`) |
-| [libro](https://github.com/MacCracken/libro) | Cryptographic audit chain — t-ron writes every verdict to libro | `../libro` (tag 2.11.3) |
-| [cyrius](https://github.com/MacCracken/cyrius) | Language toolchain | 6.7.18 |
-| [hoosh](https://github.com/MacCracken/hoosh) | LLM-assisted prompt injection detection | `../hoosh` (HTTP API, tag 2.0.0) |
-| [sigil](https://github.com/MacCracken/sigil) | Ed25519 + SHA-256 primitives — first-party pin since 2.1.8 | `../sigil` (tag 3.13.15, `dist/sigil.cyr`) |
+| [bote](https://github.com/MacCracken/bote) | MCP protocol layer — t-ron wraps its Dispatcher via SecurityGate | `../bote` (tag 3.9.0, `dist/bote-core.cyr`) |
+| [libro](https://github.com/MacCracken/libro) | Cryptographic audit chain — t-ron writes every verdict to libro | `../libro` (tag 2.15.0) |
+| [cyrius](https://github.com/MacCracken/cyrius) | Language toolchain | 6.7.24 |
+| [hoosh](https://github.com/MacCracken/hoosh) | LLM-assisted prompt injection detection (its API does not match yet: see the roadmap) | `../hoosh` |
+| [sigil](https://github.com/MacCracken/sigil) | Ed25519 + SHA-256 primitives — first-party pin since 2.1.8 | `../sigil` (tag 3.14.10, `dist/sigil.cyr`) |
 | [SecureYeoman](https://github.com/MacCracken/SecureYeoman) | T.Ron personality consumes query API and MCP tools | `../SecureYeoman` |
 
 ## License

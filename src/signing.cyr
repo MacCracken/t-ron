@@ -37,9 +37,11 @@ fn policy_verifier_key_count(v) {
 #  Add a trusted 32-byte public key. We copy the key so the caller
 #  retains ownership of the source buffer.
 fn policy_verifier_add_key(v, pubkey) {
+    var k = _tron_keep_begin();
     var owned = alloc(SIGNING_PUBKEY_SIZE);
     memcpy(owned, pubkey, SIGNING_PUBKEY_SIZE);
     vec_push(load64(v), owned);
+    _tron_keep_end(k);
     return 0;
 }
 
@@ -79,18 +81,22 @@ fn _signing_sig_path(path) {
 #    3. Try each trusted key; success on first match.
 #    4. Null-terminate the policy buffer and return the cstring.
 
+#  Both are kept between calls, so neither is on the heap, where the
+#  host's alloc_reset or the scope of the first call would take it back:
+#  the policy buffer is on the freelist, the signature buffer static.
+#
+#  The signature buffer (72 bytes) holds one byte more than a signature:
+#  the read asks for SIGNING_SIGNATURE_SIZE + 1 so an over-long .sig is
+#  detected.
 var _signing_policy_buf   = 0;
-var _signing_sig_buf      = 0;
+var _signing_sig_buf[9];
 
-#  The signature buffer holds one byte more than a signature: the read asks
-#  for SIGNING_SIGNATURE_SIZE + 1 so an over-long .sig is detected.
-#  Returns 0, or -1 if either buffer could not be allocated.
+#  Returns 0, or -1 if the policy buffer could not be allocated.
 fn _signing_ensure_buffers() {
     if (_signing_policy_buf == 0) {
-        _signing_policy_buf = alloc(SIGNING_MAX_POLICY_BYTES + 1);
-        _signing_sig_buf    = alloc(SIGNING_SIGNATURE_SIZE + 1);
+        _signing_policy_buf = fl_alloc(SIGNING_MAX_POLICY_BYTES + 1);
     }
-    if (_signing_policy_buf == 0 || _signing_sig_buf == 0) { return 0 - 1; }
+    if (_signing_policy_buf == 0) { return 0 - 1; }
     return 0;
 }
 
@@ -104,7 +110,7 @@ fn policy_verifier_verify_and_read(v, path) {
 
     var sig_path = _signing_sig_path(path);
     if (sig_path == 0) { return 0; }
-    var slen = _signing_read_all(sig_path, _signing_sig_buf, SIGNING_SIGNATURE_SIZE + 1);
+    var slen = _signing_read_all(sig_path, &_signing_sig_buf, SIGNING_SIGNATURE_SIZE + 1);
     if (slen != SIGNING_SIGNATURE_SIZE) { return 0; }
 
     var keys = policy_verifier_keys(v);
@@ -112,7 +118,7 @@ fn policy_verifier_verify_and_read(v, path) {
     var i = 0;
     while (i < n) {
         var pk = vec_get(keys, i);
-        if (verify_data(_signing_policy_buf, plen, _signing_sig_buf, pk) == 1) {
+        if (verify_data(_signing_policy_buf, plen, &_signing_sig_buf, pk) == 1) {
             #  Return the (null-terminated) policy buffer. We do NOT free it
             #  between calls — the caller is expected to hand it straight to
             #  tron_load_policy which consumes the bytes synchronously.

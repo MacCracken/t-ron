@@ -16,6 +16,138 @@ top. Mirrors bote 2.7.0's flow.
 
 _(empty)_
 
+## [2.2.6] — 2026-12-24 · Memory a host can take back; cyrius 6.7.24, libro 2.15.0, bote-core 3.9.0
+
+**1,216 assertions** in 258 groups (t-ron 542 · crypto 73 · safety 324 · detect 277; was 902 in 231), all passing,
+and no build warns about t-ron's own source. No public function is added, renamed or removed.
+
+⚠ **Consumers need cyrius 6.7.21 or later** (was 6.7.2). See *Changed — dependencies*.
+
+### Fixed
+
+- **t-ron answered wrong, or crashed, once a host took back the memory of an earlier call.** A host may send every
+  `alloc` of a call to an arena of its own (`alloc_push`, cyrius 6.7.19) and rewind it after. What one call made and a
+  later one reads went with it: the scanner's word tables, rate buckets, call histories, policies, audit events, the
+  libro entry, the buffers for files and signals, the cipher's state. Measured on
+  the 2.2.5 sources, built with 6.7.24, with an arena around each call: the second time a tool was called with
+  `x; rm -rf /` in its arguments the call was **allowed**, then every call was denied as "NUL byte in payload", the
+  audit chain stopped verifying, and the process crashed. None of that state is in the host's arena now: tables and
+  small buffers are static, large buffers and what expires are on the freelist, and the rest is allocated outside the
+  host's scope (`_tron_keep_begin` in `src/gate.cyr`). The
+  [integration guide](docs/guides/integration.md#giving-a-calls-memory-back) says what a host may take back, when, and
+  which arena to use. `alloc_reset` is another matter: it ends the whole process heap, the TRon with it, and the host
+  has to build the gate again. In 2.2.5 even a new gate failed after one, because the scanner's tables were gone.
+- **The policy engine and the safety violation log kept the caller's pointers.** `policy_grant`, `policy_revoke`,
+  `agent_policy_add_allow`, `agent_policy_add_deny` and `policy_get_or_create` stored the agent id and the pattern as
+  given, so once that buffer was reused a revoked tool was allowed again, or the agent was unknown.
+  `safety_engine_record_violation` did the same with the whole violation, and the agent's score rose back to clean, or
+  the next read of it crashed. All of them keep their own copies.
+- **The audit chain failed to verify after the host reused its `agent_id` buffer.** The libro entry kept the caller's
+  pointer, so new text in that buffer changed an entry already hashed. It names t-ron's own copy now.
+- **The `tron_policy` tool refused every policy a JSON client sent it.** It read `toml` without decoding the JSON
+  escapes, and a policy always holds quotes, so 2.2.5 answers "policy error: parse failed". The Rust version decoded it;
+  the Cyrius port never has. See *Behaviour callers will see*.
+- **`tron_risk` and `tron_audit` read `agent_id` without decoding it.** A client that spelled `team/web` as `team\/web`,
+  the same string in JSON, was told that a critical agent is a low risk, and was given no events.
+- **The pattern analyzer allowed a call it could not record.** Refused the memory for an agent's history, it judged
+  the call as if there were none. That call is flagged now: "anomalous pattern: analyzer state unavailable".
+- **The correlation detector and the safety engine's rate buckets forget what has expired.** Both kept every tool, agent
+  and pair they had seen. A tool with no call inside the window counts zero agents, and a rate bucket with no call in
+  the last minute counts zero calls, so while time moves forward neither answer changes; the memory follows the calls
+  inside the window. The buckets use a clock that cannot go back. The detector uses the call's own timestamp: if that
+  goes back, as when the system clock is set back, records it would have counted may be gone. With a
+  10-second window, 5,000 tools called one a second leave at most 64 tracked, where all 5,000 stayed. This closes S16 of
+  the [audit](docs/audit/2026-11-03.md) and the correlation half of D14.
+- **When the correlation detector cannot grow a list, it answers with an alert.** A refused allocation could leave a
+  call unrecorded, or an agent uncounted, and read as clean.
+
+### Changed — behaviour callers will see
+
+- ⚠ **An agent allowed to call `tron_policy` can now replace the whole policy with it**, as the tool is documented to
+  do. An allow list of `*` or `tron_*` covers it. Deny `tron_policy` by name for every agent that must not, or run in
+  signed mode, which refuses it.
+- **`policy_grant`, `policy_revoke`, `agent_policy_add_*` and `safety_engine_record_violation` can fail.** They return
+  -1 (`policy_get_or_create` returns 0) and change nothing when the pattern or the agent id cannot be copied; they
+  always returned 0 before. A null pattern or violation is refused the same way. Any other text of a violation that
+  cannot be copied reads `<unrecorded>`.
+- **`tron_risk` and `tron_audit` answer about the decoded `agent_id`**, and `tron_risk` echoes that one.
+- **A call the pattern analyzer cannot record is flagged**, where it was allowed.
+- **A host can give a call's memory back.** With an arena around each call to the integration guide's gate, an allowed
+  call keeps 0.7 KB of process memory and a denied one 0.8 KB, nearly all of it the audit entry; without one, 1.5 and
+  2.2 KB. Policy loads are the exception: all that parsing allocates stays, also when the policy is refused. `tron_policy`
+  calls of 61 KB with 800 agents kept 432 KB each.
+- An audit entry written on 29 February carries that date (libro 2.15.0). libro stamped it `YYYY-03-00` before.
+
+### Changed — dependencies
+
+| | 2.2.5 | 2.2.6 |
+|---|---|---|
+| cyrius | 6.7.18 | 6.7.24 |
+| libro | 2.11.3 | 2.15.0 |
+| bote-core | 3.8.15 | 3.9.0 |
+| sigil | 3.13.15 | 3.14.10 |
+| majra (through bote) | 2.13.0 | 2.13.1 |
+| patra (through libro) | 1.16.6 | 1.17.3 |
+
+- **The minimum cyrius for a consumer is 6.7.21**, for stdlib functions t-ron and bote-core call. At 6.7.20 a consumer
+  fails to build, naming them; at 6.7.21, 6.7.22 and 6.7.24 it builds and runs.
+- libro changed no digest between the two: a chain written on 2.11.3 still verifies.
+- cyrius 6.7.24's own copy of sigil is 3.14.9, so a build prints that it differs from the pinned 3.14.10. The pinned
+  one is compiled.
+- `cyrius.lock` has 63 entries and 5 commit pins (66 and 5). `dist/t-ron.deps` is unchanged.
+
+### Changed — CI and tests
+
+- **The fuzz harness tests something.** `tests/t-ron.fcyr` returned without calling t-ron. It now gives generated text
+  to the scanner, the injection detector, the policy loader, the LLM-reply parser, the safety engine, the gate and the
+  tools' arguments, 3,000 times with the heap reset in between, and compares 20,000 correlation answers with a plain
+  model of the detector. CI runs it with `--poison`.
+- **Both workflows download cyrius's installer to a file and then run it.** Piped into `sh`, a failed download was an
+  empty script, which succeeded, and the job stopped later at `cyrius: not found`.
+- The raw-syscall gate covers `tests/*.fcyr` as well; the harness ended in one.
+- New tests hold each piece of state above through a scope or an `alloc_reset`, and each refusal of memory in the
+  detector, the rate buckets, the policy engine and the violation log. 124 faults put into the code one at a time each
+  fail a suite or the fuzz harness.
+
+### Changed — documentation
+
+- **The LICENSE notice says version 3 only**, as the manifest always did.
+- The README's quick start did not compile (`registry_new` had been renamed) and now does; the integration guide needs
+  one `include` where it listed 31; its program, the quick start and the four examples were built and run on 2.2.6.
+- The integration guide's sample for "deny all except `tarang_probe`" denied that tool too, since a deny wins. It is an
+  allow list of one now. Its §4 policy denies `tron_policy`.
+- The overview said a flag ends the checks. It never has since 2.2.3: the later checks run, and any of them may deny.
+- SECURITY.md described the Rust crate and named 0.22.x as the supported version. It describes the Cyrius library now, and
+  names 2.2.x.
+- The warning that a missing `thread_local` include ends in SIGILL is gone from every file. sigil 3.14 has no such path,
+  and a missing module is a compile error.
+- The issue daimon filed about nein is archived. t-ron and nein 1.9.3 link into one program without a duplicate.
+- ⚠ **Found, not fixed: the optional LLM scan cannot talk to hoosh.** It posts to `/infer`, which no release of hoosh
+  has. Every scan ends as an error, never as clean. It is on the roadmap.
+
+### Performance
+
+2.2.5 on cyrius 6.7.18 against 2.2.6 on 6.7.24, 80 interleaved runs on one core of a busy machine, the smallest average
+of each:
+
+| | 2.2.5 | 2.2.6 | |
+|---|---:|---:|---:|
+| `policy_check` | 249 ns | 118 ns | −53 % |
+| `scanner_clean_text` | 474 ns | 272 ns | −43 % |
+| `scanner_sql_detect` | 484 ns | 270 ns | −44 % |
+| `audit_log` | 10.10 µs | 5.87 µs | −42 % |
+| `tron_check_allow` | 17.57 µs | 8.88 µs | −49 % |
+| `safety_injection_check` | 34.06 µs | 17.32 µs | −49 % |
+
+The gain is the compiler's and the dependencies': 2.2.5's own sources on 6.7.24 are within 5 % of 2.2.6 on every row,
+about 2 % faster on `audit_log` and `tron_check_allow`.
+
+The table was measured on a build from before the last few fixes of this release. In 60 more interleaved runs, that
+build and the final one differ by 4 % at most in the median of each row.
+
+The smoke binary `build/t-ron` is 28 KB (was 695 KB): it calls none of the library, and cyrius 6.7.24 drops all of it.
+The integration guide's program, which does, is 528 KB.
+
 ## [2.2.5] — 2026-11-06 · Two constructors renamed, so a host can link t-ron beside nein; bote-core 3.8.15
 
 **902 assertions** (t-ron 407 · crypto 64 · safety 239 · detect 192), unchanged, all passing, and every build
@@ -27,7 +159,7 @@ prints zero warnings. No behaviour changes.
   scope. In daimon the first was a compile error by arity. The second has one arity and two meanings, so
   alone it would have compiled, and `tron_new` would have stored nein's vec-shaped engine where `policy_check` reads
   a hashmap. They are now **`tron_agent_policy_new`** and **`tron_policy_engine_new`**. Filed by daimon:
-  [`docs/development/issues/2026-11-06-policy-constructors-collide-with-nein.md`](docs/development/issues/2026-11-06-policy-constructors-collide-with-nein.md).
+  [`docs/development/issues/archived/2026-11-06-policy-constructors-collide-with-nein.md`](docs/development/issues/archived/2026-11-06-policy-constructors-collide-with-nein.md).
 
 ### Changed — API
 

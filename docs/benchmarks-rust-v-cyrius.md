@@ -60,7 +60,10 @@ additions — the underlying functions all exist in the Cyrius port):
 | Transitive dep closure | `target/release/deps/` 193 MB of `.rlib` files | — | — |
 
 The 2.2.3 binary carries libro's audit chain, bote's core, and the full
-sigil bundle; cyrius 6.7.18 drops the dead code (2.06 MB of it).
+sigil bundle; cyrius 6.7.18 drops the dead code (2.06 MB of it). `build/t-ron`
+is a smoke test that calls none of them, and cyrius 6.7.24 drops them too: it
+is 28 KB at 2.2.6. A program that uses them (the integration guide's, with
+the gate, signed policies and SIGHUP reload) is 528 KB under `CYRIUS_DCE=1`.
 
 The Rust column lists library + closure because `t-ron 0.90.0` was a
 crate — an actual deployable needed tokio, serde, chrono, dashmap,
@@ -114,7 +117,7 @@ Absolute throughput, not ratios:
   No runtime, no libc, no dynamic loader, no allocator surprises.
 - **Zero external deps** beyond libro + bote + sigil (all Cyrius).
 - **No tokio worker pool, no serde codegen, no trait vtable soup.**
-  The bump allocator is the whole memory story.
+  A bump allocator and a freelist are the whole memory story.
 
 The trade is raw throughput for **~500× smaller artifact**,
 **35 % fewer LOC**, and a drastically smaller supply-chain surface.

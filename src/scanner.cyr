@@ -2,9 +2,9 @@
 #
 #  Ported from rust-old/src/scanner.rs.
 #
-#  The Rust version uses `regex` crate with four LazyLock regexes.
-#  Cyrius has no regex engine, so patterns are hand-rolled as
-#  case-insensitive scans with word-boundary checks. Every rule is one
+#  The Rust version uses the `regex` crate with four LazyLock regexes.
+#  Here the patterns are hand-rolled as case-insensitive scans with
+#  word-boundary checks, not run by an engine. Every rule is one
 #  forward pass, or a bounded number of them, so a leaf scans in O(N):
 #  the gate is synchronous and a crafted payload must not stall it.
 #  Rules, in check order (the first that matches names the threat):
@@ -150,16 +150,21 @@ fn _sc_find_delim2(buf, buflen, start, a, b) {
 }
 
 #  ============================================================
-#  Lazy tables  --  byte classes, SQL words, shell commands
+#  Tables  --  byte classes, SQL words, shell commands
 #  ============================================================
+#
+#  Filled by the first scan, in static storage. On the heap they would be
+#  gone after the host's alloc_reset, or after the scope of the call that
+#  filled them, and the next scan would match against whatever is there.
 
-var _sc_cls     = 0;        #  256 byte-class bytes
-var _sc_sql_kw  = 0;        #  {word, len, roles} x _sc_sql_n, 24 bytes each
+var _sc_ready   = 0;        #  1 once the tables are filled
+var _sc_cls[32];            #  256 byte-class bytes
+var _sc_sql_kw[51];         #  {word, len, roles} x 17, 24 bytes each
 var _sc_sql_n   = 0;
-var _sc_sh_bins = 0;        #  {word, len, versioned} x _sc_sh_n, 24 bytes each
+var _sc_sh_bins[60];        #  {word, len, versioned} x 20, 24 bytes each
 var _sc_sh_n    = 0;
-var _sc_tpl_brace_kw  = 0;
-var _sc_tpl_dollar_kw = 0;
+var _sc_tpl_brace_kw[3];
+var _sc_tpl_dollar_kw[3];
 
 fn _sc_tab_add(t, idx, word, v) {
     var e = t + idx * 24;
@@ -170,8 +175,7 @@ fn _sc_tab_add(t, idx, word, v) {
 }
 
 fn _sc_init_cls() {
-    var t = alloc(256);
-    if (t == 0) { return 0 - 1; }
+    var t = &_sc_cls;
     var c = 0;
     while (c < 256) {
         var f = 0;
@@ -188,13 +192,11 @@ fn _sc_init_cls() {
         store8(t + c, f);
         c = c + 1;
     }
-    _sc_cls = t;
     return 0;
 }
 
 fn _sc_init_sql() {
-    var t = alloc(17 * 24);
-    if (t == 0) { return 0 - 1; }
+    var t = &_sc_sql_kw;
     var k = 0;
     k = _sc_tab_add(t, k, "union",       _SC_K_A | _SC_K_UNION);
     k = _sc_tab_add(t, k, "select",      _SC_K_A | _SC_K_SELECT);
@@ -214,15 +216,13 @@ fn _sc_init_sql() {
     k = _sc_tab_add(t, k, "set",         _SC_K_B);
     k = _sc_tab_add(t, k, "xp_cmdshell", _SC_K_ALONE);
     _sc_sql_n = k;
-    _sc_sql_kw = t;
     return 0;
 }
 
 #  `versioned` = 1: an interpreter whose binary may carry a version
 #  suffix of digits (python3, php8, perl5).
 fn _sc_init_sh() {
-    var t = alloc(20 * 24);
-    if (t == 0) { return 0 - 1; }
+    var t = &_sc_sh_bins;
     var k = 0;
     k = _sc_tab_add(t, k, "rm",      0);
     k = _sc_tab_add(t, k, "cat",     0);
@@ -245,40 +245,34 @@ fn _sc_init_sh() {
     k = _sc_tab_add(t, k, "php",     1);
     k = _sc_tab_add(t, k, "node",    1);
     _sc_sh_n = k;
-    _sc_sh_bins = t;
     return 0;
 }
 
 fn _sc_init_tpl() {
-    var a = alloc(3 * 8);
-    if (a == 0) { return 0 - 1; }
+    var a = &_sc_tpl_brace_kw;
     store64(a +  0, "config");
     store64(a +  8, "self");
     store64(a + 16, "request");
-    var b = alloc(3 * 8);
-    if (b == 0) { return 0 - 1; }
+    var b = &_sc_tpl_dollar_kw;
     store64(b +  0, "Runtime");
     store64(b +  8, "Process");
     store64(b + 16, "exec");
-    _sc_tpl_brace_kw = a;
-    _sc_tpl_dollar_kw = b;
     return 0;
 }
 
-#  0 once every table is built, -1 if an allocation was refused (the
-#  caller then fails closed). _sc_cls is set last, so a refused table is
-#  retried on the next scan rather than left half-built.
 fn _sc_init() {
-    if (_sc_cls != 0) { return 0; }
-    if (_sc_sql_kw == 0)       { if (_sc_init_sql() != 0) { return 0 - 1; } }
-    if (_sc_sh_bins == 0)      { if (_sc_init_sh()  != 0) { return 0 - 1; } }
-    if (_sc_tpl_brace_kw == 0) { if (_sc_init_tpl() != 0) { return 0 - 1; } }
-    return _sc_init_cls();
+    if (_sc_ready == 1) { return 0; }
+    _sc_init_sql();
+    _sc_init_sh();
+    _sc_init_tpl();
+    _sc_init_cls();
+    _sc_ready = 1;
+    return 0;
 }
 
 #  OR of the byte classes present in buf[0..buflen).
 fn _sc_classify(buf, buflen) {
-    var t = _sc_cls;
+    var t = &_sc_cls;
     var f = 0;
     var i = 0;
     while (i < buflen) {
@@ -289,7 +283,7 @@ fn _sc_classify(buf, buflen) {
 }
 
 fn _sc_word_at(buf, i) {
-    return load8(_sc_cls + load8(buf + i)) & _SC_C_WORD;
+    return load8(&_sc_cls + load8(buf + i)) & _SC_C_WORD;
 }
 
 #  ============================================================
@@ -302,7 +296,7 @@ fn _sc_sql_word_roles(buf, s, n) {
     var c0 = _sc_to_lower(load8(buf + s));
     var k = 0;
     while (k < _sc_sql_n) {
-        var e = _sc_sql_kw + k * 24;
+        var e = &_sc_sql_kw + k * 24;
         if (load64(e + 8) == n) {
             var kw = load64(e);
             if (load8(kw) == c0) {
@@ -513,7 +507,7 @@ fn _sc_skip_shell_filler(buf, buflen, pos) {
 fn _sc_shell_word_match(w, wl) {
     var k = 0;
     while (k < _sc_sh_n) {
-        var e = _sc_sh_bins + k * 24;
+        var e = &_sc_sh_bins + k * 24;
         var bl = load64(e + 8);
         if (wl >= bl && memeq(w, load64(e), bl) == 1) {
             if (wl == bl) { return 1; }
@@ -618,7 +612,7 @@ fn _sc_check_tpl_span(buf, buflen, oa, ob, ca, cb) {
     }
     var k = 0;
     while (k < 3) {
-        if (_sc_contains_ci(buf, s, close, load64(_sc_tpl_brace_kw + k * 8)) == 1) { return 1; }
+        if (_sc_contains_ci(buf, s, close, load64(&_sc_tpl_brace_kw + k * 8)) == 1) { return 1; }
         k = k + 1;
     }
     return 0;
@@ -645,7 +639,7 @@ fn _sc_check_tpl_dollar(buf, buflen) {
             if (c != 35) {
                 var k = 0;
                 while (k < 3) {
-                    if (_sc_contains_ci(buf, i + 2, close, load64(_sc_tpl_dollar_kw + k * 8)) == 1) { return 1; }
+                    if (_sc_contains_ci(buf, i + 2, close, load64(&_sc_tpl_dollar_kw + k * 8)) == 1) { return 1; }
                     k = k + 1;
                 }
             }
@@ -751,7 +745,7 @@ fn _sc_check_path(buf, buflen) {
 #  leaf; it may contain NUL bytes (buflen bounds it, not a terminator).
 
 fn scanner_scan_text(buf, buflen) {
-    if (_sc_init() != 0) { return "scanner tables unavailable"; }
+    _sc_init();
     var f = _sc_classify(buf, buflen);
     if ((f & _SC_C_NUL) != 0) { return "NUL byte in payload"; }
     if (_sc_check_sql(buf, buflen, f) == 1) { return "SQL injection pattern"; }
@@ -870,7 +864,8 @@ fn _sc_json_unescape(dst, src, n) {
 
 #  Decode scratch, reused across leaves and calls (t-ron is single-
 #  threaded; see docs/architecture/overview.md). Grows geometrically, so
-#  steady-state scanning allocates nothing.
+#  steady-state scanning allocates nothing. On the freelist, so it outlives
+#  the host's alloc_reset and any scope, and an outgrown block is given back.
 var _sc_scratch     = 0;
 var _sc_scratch_cap = 0;
 
@@ -879,8 +874,9 @@ fn _sc_scratch_for(n) {
     var cap = _sc_scratch_cap * 2;
     if (cap < 256) { cap = 256; }
     if (cap < n)   { cap = n; }
-    var b = alloc(cap);
+    var b = fl_alloc(cap);
     if (b == 0) { return 0; }
+    if (_sc_scratch != 0) { fl_free(_sc_scratch); }
     _sc_scratch = b;
     _sc_scratch_cap = cap;
     return b;

@@ -151,6 +151,23 @@ Two of those three are done, and the engine fails closed on memory too:
   pattern `allocation_failed`). The verdict is shared: callers must not
   modify it.
 
-Still open: bounding the rate buckets. With an allocator that never
-frees, evicting idle buckets reclaims nothing; a cap does, and what a
-full table does is a policy decision.
+Still open at 2.2.4: bounding the rate buckets. With an allocator that
+never frees, evicting idle buckets reclaims nothing.
+
+## Amendment — 2.2.6
+
+The last of the three is done:
+
+- **Idle rate buckets are given back.** A bucket whose timestamps have all
+  left the 60-second window counts zero calls, so it answers as a new one
+  would. The buckets are on the freelist now, and a sweep frees those that
+  are idle when a new pair arrives and the number held has doubled since
+  the last sweep (at least 64). No answer changes, and no cap is needed:
+  the memory follows the pairs active in the last minute. A bucket that
+  cannot be allocated blocks the call, as any failed allocation does.
+- **What the engine keeps survives a host's allocation scope**: the policy
+  list, the violation log, the breaker's window, the buckets, the lookalike
+  table and the shared failure verdict. The log copies each violation with its
+  strings and verdict, and `safety_engine_record_violation` returns -1 when it
+  cannot. Policies and rules are not copied, since a caller goes on changing
+  them after adding them: build those, and their strings, outside the scope.

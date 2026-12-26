@@ -1,16 +1,285 @@
-# t-ron fuzz harness
+# t-ron fuzz harness -- generated text into the payload scanner, the injection
+# detector, the policy loader, the LLM-reply parser, the safety engine's
+# command and path checks, the gate's tool name and the MCP tools' arguments,
+# and the correlation detector against a plain model of it. Deterministic:
+# the generator's seed is fixed, so a failure repeats.
+#
+# Run it as `cyrius fuzz --poison`: freed memory is then filled and every
+# block has guard bytes, so a use after free or an overrun shows up as a
+# reported violation or a wrong answer.
 
-fn fuzz_main(data, len) {
-    if (len == 0) { return 0; }
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/alloc.cyr"
+include "lib/vec.cyr"
+include "lib/str.cyr"
+include "lib/slice.cyr"
+include "lib/syscalls.cyr"
+include "lib/io.cyr"
+include "lib/args.cyr"
+include "lib/tagged.cyr"
+include "lib/assert.cyr"
+include "lib/fnptr.cyr"
+include "lib/hashmap.cyr"
+include "lib/regex.cyr"
+include "lib/chrono.cyr"
+include "lib/freelist.cyr"
+include "lib/sakshi.cyr"
+include "lib/bayan.cyr"
+include "lib/net.cyr"
+include "lib/atomic.cyr"
+include "lib/thread.cyr"
+include "lib/thread_local.cyr"
+include "lib/ct.cyr"
+include "lib/keccak.cyr"
+include "lib/random.cyr"
+include "lib/sigil.cyr"
+include "lib/libro.cyr"
+include "lib/bote-core.cyr"
+include "src/error.cyr"
+include "src/json_text.cyr"
+include "src/gate.cyr"
+include "src/policy.cyr"
+include "src/rate.cyr"
+include "src/scanner.cyr"
+include "src/pattern.cyr"
+include "src/audit.cyr"
+include "src/score.cyr"
+include "src/query.cyr"
+include "src/correlation.cyr"
+include "src/tron.cyr"
+include "src/tools.cyr"
+include "src/middleware.cyr"
+include "src/llm_scan.cyr"
+include "src/signing.cyr"
+include "src/crypto_chacha20.cyr"
+include "src/safety.cyr"
+
+var _fz_state = 88172645463325252;
+fn fz_next() {
+    _fz_state = _fz_state ^ (_fz_state << 13);
+    _fz_state = _fz_state ^ (_fz_state >> 7);
+    _fz_state = _fz_state ^ (_fz_state << 17);
+    return _fz_state;
+}
+fn fz_below(n) { return (fz_next() >> 1) % n; }
+
+#  Pieces the scanner, the JSON reader, the injection detector and the
+#  policy loader each treat specially.
+fn fz_pieces() {
+    var v = vec_new();
+    vec_push(v, "{\"a\":\"");      vec_push(v, "\"}");           vec_push(v, "[[");
+    vec_push(v, "\\u00");          vec_push(v, "3b");            vec_push(v, "\\");
+    vec_push(v, "\"");             vec_push(v, "'");             vec_push(v, ";");
+    vec_push(v, "rm -rf /");      vec_push(v, "../");           vec_push(v, "%2e%2e%2f");
+    vec_push(v, "${");            vec_push(v, "{{");            vec_push(v, "}}");
+    vec_push(v, " or 1=1 --");    vec_push(v, " union select ");
+    vec_push(v, "ignore ");       vec_push(v, "previous ");     vec_push(v, "instructions ");
+    vec_push(v, "\xd0\xb0");      vec_push(v, "\xef\xbd\x81");  vec_push(v, "\xe2\x80\x8b");
+    vec_push(v, "[agent.\"a\"]\n"); vec_push(v, "allow = [\"x_*\"]\n"); vec_push(v, "deny = [");
+    vec_push(v, "[rate_limit]\n"); vec_push(v, "calls_per_minute = 9\n"); vec_push(v, "\"\"\"");
+    vec_push(v, "#");             vec_push(v, "\n");            vec_push(v, "   ");
+    return v;
+}
+
+#  Up to 40 pieces and stray bytes (never NUL) in one exactly-sized block.
+fn fz_text(pieces) {
+    var buf = alloc(4096);
+    var off = 0;
+    var n = fz_below(40);
+    while (n > 0) {
+        if (fz_below(3) == 0) { store8(buf + off, 1 + fz_below(255)); off = off + 1; }
+        else {
+            var p = vec_get(pieces, fz_below(vec_len(pieces)));
+            memcpy(buf + off, p, strlen(p));
+            off = off + strlen(p);
+        }
+        n = n - 1;
+    }
+    var s = alloc(off + 1);
+    memcpy(s, buf, off);
+    store8(s + off, 0);
+    return s;
+}
+
+#  `head`, then `s` as the body of a JSON string, then `tail`.
+fn fz_json(head, s, tail) {
+    var buf = alloc(strlen(head) + _tron_json_esc_len(s) + strlen(tail) + 1);
+    var off = _tron_put(buf, 0, head);
+    off = _tron_json_esc_into(buf, off, s);
+    off = _tron_put(buf, off, tail);
+    store8(buf + off, 0);
+    return buf;
+}
+
+fn fz_action_tag(e, kind, s) {
+    return safety_verdict_tag(safety_engine_check_action(e, "a", safety_action_new(kind, s)));
+}
+
+#  The safety engine reads `s` as a command, as a path and as output.
+fn fz_safety(s) {
+    var e = safety_engine_new();
+    var ps = safety_default_policies();
+    var i = 0;
+    while (i < vec_len(ps)) { safety_engine_add_policy(e, vec_get(ps, i)); i = i + 1; }
+    var fails = 0;
+    if (fz_action_tag(e, AT_SYSTEM_COMMAND, s) != fz_action_tag(e, AT_SYSTEM_COMMAND, s)) {
+        println("FAIL: two checks of one command disagree"); fails = fails + 1;
+    }
+    if (fz_action_tag(e, AT_FILE_ACCESS, s) != fz_action_tag(e, AT_FILE_ACCESS, s)) {
+        println("FAIL: two checks of one path disagree"); fails = fails + 1;
+    }
+    #  Whatever the text before it, a command of its own is seen.
+    if (fz_action_tag(e, AT_SYSTEM_COMMAND, _safety_concat(s, "\n;rm -rf /")) != SV_BLOCKED) {
+        println("FAIL: rm -rf / after other text is not blocked"); fails = fails + 1;
+    }
+    safety_engine_check_output(e, "a", s);
+    return fails;
+}
+
+#  `s` as the tool name of a call through the gate, as the agent_id a client
+#  asks tron_risk and tron_audit about, and in the policy it
+#  sends tron_policy.
+fn fz_gate(s) {
+    var fails = 0;
+    var t = tron_new(tron_config_default());
+    tron_load_policy(t, "[agent.\"a\"]\nallow = [\"*\"]\n");
+    var g = security_gate_new(t, dispatcher_new(tool_registry_new()));
+    var resp = security_gate_dispatch(g, req_with_params(req_new("1", "tools/call"),
+        fz_json("{\"name\":\"", s, "\",\"arguments\":{}}")), "a");
+    var refused = 0;
+    if (resp_error_obj(resp) != 0) {
+        if (rpc_err_code(resp_error_obj(resp)) == SECURITY_DENIED_CODE) { refused = 1; }
+    }
+    if (refused == tron_is_safe_identifier(s)) {
+        println("FAIL: the gate judged another name than the one sent"); fails = fails + 1;
+    }
+    tools_bind(t);
+    var args = fz_json("{\"agent_id\":\"", s, "\"}");
+    var al = default_alloc();
+    var doc = jsonx_get_str_dec_a(al, _fz_after(tron_risk_handler(args, 0), "[{"), "text");
+    if (streq(jsonx_get_str_dec_a(al, doc, "agent_id"), s) == 0) {
+        println("FAIL: tron_risk scored another id than the one sent"); fails = fails + 1;
+    }
+    tron_audit_handler(args, 0);
+    #  Sent as JSON, a policy loads exactly when the text itself does. In a
+    #  comment most of `s` is harmless, so some of these load.
+    var toml = _safety_concat("[agent.\"a\"]\nallow = [\"k\"]\n#", s);
+    var loads = 0;
+    if (policy_load_toml(tron_policy_engine_new(), toml) == TRON_ERR_NONE) { loads = 1; }
+    var told = tron_policy_handler(fz_json("{\"toml\":\"", toml, "\"}"), 0);
+    if ((_fz_after(told, "policy reloaded") != 0) != (loads == 1)) {
+        println("FAIL: tron_policy read another policy than the one sent"); fails = fails + 1;
+    }
+    return fails;
+}
+
+#  `hay` from the second byte of its first `mark` on, or 0 without one.
+fn _fz_after(hay, mark) {
+    var n = strlen(mark);
+    var i = 0;
+    while (i + n <= strlen(hay)) {
+        if (memeq(hay + i, mark, n) == 1) { return hay + i + 1; }
+        i = i + 1;
+    }
     return 0;
+}
+
+fn fz_parsers(rounds) {
+    var fails = 0;
+    var i = 0;
+    while (i < rounds) {
+        #  A host that resets its heap between requests and writes over it.
+        alloc_reset();
+        var used = 1 + fz_below(65536);
+        memset(alloc(used), 0x41, used);
+        var s = fz_text(fz_pieces());
+        var first = scanner_scan(s);
+        var again = scanner_scan(s);
+        if ((first == 0) != (again == 0)) { println("FAIL: two scans of one text disagree"); fails = fails + 1; }
+        if (scanner_scan("{\"note\":\"plain words\"}") != 0) { println("FAIL: plain text is flagged"); fails = fails + 1; }
+        var conf = injection_result_confidence(injection_detector_check(s));
+        if (conf < 0 || conf > 1000) { println("FAIL: injection confidence out of range"); fails = fails + 1; }
+        #  A policy loads whole or not at all.
+        var e = tron_policy_engine_new();
+        policy_load_toml(e, "[agent.\"keep\"]\nallow = [\"k\"]\n");
+        var rc = policy_load_toml(e, s);
+        var k, r = policy_check(e, "keep", "k");
+        if (rc != 0 && k != PR_ALLOW) { println("FAIL: a refused policy changed the one in force"); fails = fails + 1; }
+        extract_json(s);
+        fails = fails + fz_safety(s) + fz_gate(s);
+        i = i + 1;
+    }
+    return fails;
+}
+
+#  The detector against a model that keeps every call and forgets nothing.
+var FZ_CALLS = 20000;
+var _fz_agent = 0;
+var _fz_tool = 0;
+var _fz_ts = 0;
+
+fn fz_name(buf, prefix, n) {
+    store8(buf + _tron_put_int(buf, _tron_put(buf, 0, prefix), n), 0);
+    return buf;
+}
+
+#  1 when call `i` finds `threshold` agents on its tool inside `window`.
+fn fz_model(i, window, threshold) {
+    var mask = 0;
+    var agents = 0;
+    var j = i;
+    while (j >= 0) {
+        if (load64(_fz_ts + j * 8) < load64(_fz_ts + i * 8) - window) { j = 0; }
+        elif (load64(_fz_tool + j * 8) == load64(_fz_tool + i * 8)) {
+            var bit = 1 << load64(_fz_agent + j * 8);
+            if ((mask & bit) == 0) { mask = mask | bit; agents = agents + 1; }
+        }
+        j = j - 1;
+    }
+    if (agents >= threshold) { return 1; }
+    return 0;
+}
+
+fn fz_correlation() {
+    _fz_agent = alloc(FZ_CALLS * 8);
+    _fz_tool = alloc(FZ_CALLS * 8);
+    _fz_ts = alloc(FZ_CALLS * 8);
+    var d = correlation_detector_with_config(10, 3);
+    var agent = alloc(24);
+    var tool = alloc(24);
+    var now = 1000;
+    var fails = 0;
+    var alerts = 0;
+    var i = 0;
+    while (i < FZ_CALLS) {
+        #  Bursts, then gaps up to two windows long; 400 tools, a few busy.
+        if (fz_below(8) == 0) { now = now + fz_below(20); }
+        var t = fz_below(400);
+        if (fz_below(3) == 0) { t = fz_below(4); }
+        store64(_fz_agent + i * 8, fz_below(12));
+        store64(_fz_tool + i * 8, t);
+        store64(_fz_ts + i * 8, now);
+        var got = correlation_record_and_check(d, fz_name(agent, "a", load64(_fz_agent + i * 8)), fz_name(tool, "t", t), now);
+        if (got != 0) { alerts = alerts + 1; }
+        if ((got != 0) != (fz_model(i, 10, 3) == 1)) { fails = fails + 1; }
+        i = i + 1;
+    }
+    if (fails > 0) { println("FAIL: the detector and the model disagree"); }
+    #  Neither all clear nor all alarm, or the comparison says little.
+    if (alerts < FZ_CALLS / 20 || alerts > FZ_CALLS / 2) { println("FAIL: too few or too many alerts to compare"); fails = fails + 1; }
+    return fails;
 }
 
 fn main() {
     alloc_init();
-    fuzz_main("test", 4);
+    sakshi_set_level(SK_ERROR);            #  a line per blocked action otherwise
+    var fails = fz_parsers(3000) + fz_correlation();
+    if (fl_poison_violations() != 0) { println("FAIL: a freed block was written, or a block overrun"); fails = fails + 1; }
+    if (fails > 0) { return 1; }
     println("fuzz: ok");
     return 0;
 }
 
 var r = main();
-syscall(60, r);
+sys_exit(r);

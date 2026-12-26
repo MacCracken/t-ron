@@ -64,18 +64,17 @@ fn sighup_init() {
 #  code on reload failure, or TRON_ERR_IO when the descriptor cannot be
 #  read (anything but "nothing queued": EAGAIN, or a retried EINTR).
 
-var _sighup_buf = 0;
+#  One signalfd_siginfo (SIGNALFD_SIGINFO_SIZE bytes), reused by every drain.
+var _sighup_buf[16];
 var _SIGHUP_EAGAIN = 11;
 var _SIGHUP_EINTR  = 4;
 
 fn sighup_drain_and_reload(fd, tron) {
     if (fd < 0) { return TRON_ERR_IO; }
-    if (_sighup_buf == 0) { _sighup_buf = alloc(SIGNALFD_SIGINFO_SIZE); }
-    if (_sighup_buf == 0) { return TRON_ERR_IO; }
 
     var saw_signal = 0;
     while (1 == 1) {
-        var n = sys_read(fd, _sighup_buf, SIGNALFD_SIGINFO_SIZE);
+        var n = sys_read(fd, &_sighup_buf, SIGNALFD_SIGINFO_SIZE);
         if (n == SIGNALFD_SIGINFO_SIZE) { saw_signal = 1; }
         elif (n == 0 - _SIGHUP_EINTR) { saw_signal = saw_signal; }
         elif (n == 0 - _SIGHUP_EAGAIN) { break; }

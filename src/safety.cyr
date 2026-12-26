@@ -212,7 +212,9 @@ fn safety_policy_priority(p)    { return load64(p + 32); }
 fn safety_policy_enabled(p)     { return load64(p + 40); }
 
 fn safety_policy_add_rule(p, r) {
+    var k = _tron_keep_begin();
     vec_push(load64(p + 16), r);
+    _tron_keep_end(k);
     return p;
 }
 
@@ -428,22 +430,29 @@ fn _safety_log_blocked(v) {
 #  injection_detector_check) compares the count before and after its
 #  work and, if it moved, returns the prebuilt "safety: allocation
 #  failed" Blocked verdict whatever the rules decided, so a buffer that
-#  could not be built never reads as a clean check. The verdict is built
-#  with the engine, before memory runs out; treat it as read-only.
+#  could not be built never reads as a clean check. The verdict is static,
+#  so it needs no memory of its own; treat it as read-only.
 var _safety_alloc_failures = 0;
-var _safety_oom_verdict = 0;
+var _safety_oom_verdict[4];
+
+fn _safety_alloc_failed() {
+    _safety_alloc_failures = _safety_alloc_failures + 1;
+    return 0;
+}
 
 fn _safety_alloc(n) {
     var p = alloc(n);
-    if (p == 0) { _safety_alloc_failures = _safety_alloc_failures + 1; }
+    if (p == 0) { _safety_alloc_failed(); }
     return p;
 }
 
 fn _safety_oom_blocked() {
-    if (_safety_oom_verdict == 0) {
-        _safety_oom_verdict = _safety_blocked_hard("safety: allocation failed", "safety-engine");
-    }
-    return _safety_oom_verdict;
+    var v = &_safety_oom_verdict;
+    store64(v,      SV_BLOCKED);
+    store64(v + 8,  "safety: allocation failed");
+    store64(v + 16, "safety-engine");
+    store64(v + 24, 1);
+    return v;
 }
 
 #  ============================================================
@@ -540,7 +549,10 @@ fn _safety_inj_space_len(s, i, n) {
 #  letter; a lookalike of I or l maps to the letter it stands in for.
 #  The table is indexed by the two UTF-8 bytes (lead 0xC4..0xD4), built
 #  on first use; 0 = no fold.
-var _safety_conf_tab = 0;
+#  SAFETY_CONF_SIZE bytes, static: on the heap the table would be gone
+#  after the host's alloc_reset, or the scope of the check that filled it.
+var _safety_conf_tab[136];
+var _safety_conf_ready = 0;
 var SAFETY_CONF_LEAD0 = 0xC4;
 var SAFETY_CONF_SIZE  = 1088;           #  17 lead bytes x 64
 
@@ -550,8 +562,7 @@ fn _safety_conf_put(t, cp, ch) {
 }
 
 fn _safety_conf_build() {
-    var t = _safety_alloc(SAFETY_CONF_SIZE);
-    if (t == 0) { return 0; }
+    var t = &_safety_conf_tab;
     memset(t, 0, SAFETY_CONF_SIZE);
     #  Latin extensions and IPA
     _safety_conf_put(t, 0x0131, 105);   #  ı dotless i
@@ -591,8 +602,8 @@ fn _safety_conf_build() {
     _safety_conf_put(t, 0x04BB, 104); _safety_conf_put(t, 0x04CF, 108);
     _safety_conf_put(t, 0x0501, 100); _safety_conf_put(t, 0x051B, 113);
     _safety_conf_put(t, 0x051D, 119);
-    _safety_conf_tab = t;
-    return t;
+    _safety_conf_ready = 1;
+    return 0;
 }
 
 #  (byte length, ASCII letter) of the confusable at s+i, or (0, 0):
@@ -605,9 +616,8 @@ fn _safety_inj_confusable(s, i, n) {
     var c2 = load8(s + i + 1) & 0xFF;
     if (c <= 0xD4) {
         if (c2 < 0x80 || c2 > 0xBF) { return (0, 0); }
-        var t = _safety_conf_tab;
-        if (t == 0) { t = _safety_conf_build(); }
-        if (t == 0) { return (0, 0); }
+        if (_safety_conf_ready == 0) { _safety_conf_build(); }
+        var t = &_safety_conf_tab;
         var ch = load8(t + (c - SAFETY_CONF_LEAD0) * 64 + (c2 - 0x80)) & 0xFF;
         if (ch == 0) { return (0, 0); }
         return (2, ch);
@@ -918,17 +928,24 @@ fn _safety_injection_scan(input) {
 }
 
 #  Unsafe, full confidence, pattern "allocation_failed": what the
-#  detector returns when a buffer could not be allocated. Built on the
-#  first check, before the scan; treat it as read-only.
-var _safety_oom_injection = 0;
+#  detector returns when a buffer could not be allocated. The result is
+#  static and its pattern list is made by the first check, before the scan,
+#  on the freelist, which a host's scope or alloc_reset does not reach;
+#  treat both as read-only.
+var _safety_oom_injection[3];
+var _safety_oom_patterns = 0;
 
 fn _safety_oom_injection_result() {
-    if (_safety_oom_injection == 0) {
-        var pats = vec_new();
-        vec_push(pats, "allocation_failed");
-        _safety_oom_injection = injection_result_new(0, 1000, pats);
+    if (_safety_oom_patterns == 0) {
+        var pats = vec_new_a(fl_allocator());
+        if (pats != 0) { vec_push_a(fl_allocator(), pats, "allocation_failed"); }
+        _safety_oom_patterns = pats;
     }
-    return _safety_oom_injection;
+    var r = &_safety_oom_injection;
+    store64(r,      0);
+    store64(r + 8,  1000);
+    store64(r + 16, _safety_oom_patterns);
+    return r;
 }
 
 fn injection_detector_check(input) {
@@ -945,7 +962,7 @@ fn injection_detector_check(input) {
 
 #  Drop timestamps older than `cutoff` from `v` in place (order kept)
 #  and return the new length. The vec's buffer is reused, so a
-#  long-lived window never reallocates under the bump allocator.
+#  long-lived window does not reallocate.
 fn _safety_prune_ts(v, cutoff) {
     var n = vec_len(v);
     var w = 0;
@@ -1038,7 +1055,9 @@ fn safety_circuit_breaker_record_violation(b) {
 
     var n = _safety_prune_ts(failures, now - load64(b + 24));
     _safety_drop_oldest(failures, n - thr + 1);       #  room for `now` under the cap
+    var k = _tron_keep_begin();
     vec_push(failures, now);
+    _tron_keep_end(k);
 
     var state = load64(b);
     if (state == CS_HALF_OPEN) {
@@ -1090,22 +1109,26 @@ fn safety_circuit_breaker_reset(b) {
 #  SafetyEngine  --  top-level policy evaluator + violation log
 #  ============================================================
 #
-#  Layout (24 bytes):
+#  Layout (32 bytes):
 #    +0   policies       vec<SafetyPolicy ptr>, kept in descending
 #                        priority by safety_engine_add_policy (stable:
 #                        equal priorities keep insertion order)
-#    +8   violations     vec<SafetyViolation ptr>
+#    +8   violations     vec<SafetyViolation ptr>, the engine's own copies
 #    +16  rate_buckets   hashmap<rate key, vec<i64 ns timestamps>>; key
-#                        format at _safety_rate_key_write. DEFERRED:
-#                        idle buckets are not evicted, so the map grows
-#                        with the number of distinct (agent, rule) pairs.
+#                        format at _safety_rate_key_write. All of it is
+#                        on the freelist, and idle buckets are given back
+#                        (_safety_rate_sweep).
+#    +24  sweep_at       i64, buckets held when the next sweep is due
+
+#  The fewest rate buckets held before a new one triggers a sweep.
+var SAFETY_SWEEP_MIN = 64;
 
 fn safety_engine_new() {
-    _safety_oom_blocked();
-    var e = alloc(24);
+    var e = alloc(32);
     store64(e,      vec_new());
     store64(e + 8,  vec_new());
-    store64(e + 16, map_new());
+    store64(e + 16, map_new_a(fl_allocator()));
+    store64(e + 24, SAFETY_SWEEP_MIN);
     return e;
 }
 
@@ -1117,7 +1140,9 @@ fn safety_engine_violations(e) { return load64(e + 8); }
 fn safety_engine_add_policy(e, policy) {
     if (policy == 0) { return 0 - 1; }
     var ps = load64(e);
+    var k = _tron_keep_begin();
     vec_push(ps, policy);
+    _tron_keep_end(k);
     var prio = safety_policy_priority(policy);
     var j = vec_len(ps) - 1;
     while (j > 0 && safety_policy_priority(vec_get(ps, j - 1)) < prio) {
@@ -1193,13 +1218,58 @@ fn _safety_rate_key_write(buf, agent_id, rule) {
     return off;
 }
 
-#  Owned copy of the bucket key for (agent, rule); 0 when it cannot be
-#  allocated.
+#  The bucket key for (agent, rule) on the freelist, the caller's to
+#  fl_free; 0 when it cannot be allocated.
 fn _safety_rate_key(agent_id, rule) {
-    var buf = _safety_alloc(_safety_rate_key_bound(agent_id, rule));
-    if (buf == 0) { return 0; }
+    var buf = fl_alloc(_safety_rate_key_bound(agent_id, rule));
+    if (buf == 0) { return _safety_alloc_failed(); }
     _safety_rate_key_write(buf, agent_id, rule);
     return buf;
+}
+
+#  How long a bucket's timestamps count, in nanoseconds.
+var SAFETY_RATE_WINDOW_NS = 60000000000;
+
+#  map_iter_ctx callback for _safety_rate_sweep; ctx = {map, cutoff}.
+#  Deleting the entry being visited is safe: map_delete moves nothing.
+fn _safety_rate_sweep_one(ctx, key, bucket) {
+    if (_safety_prune_ts(bucket, load64(ctx + 8)) > 0) { return 0; }
+    map_delete(load64(ctx), key);
+    vec_free_a(fl_allocator(), bucket);
+    fl_free(key);
+    return 0;
+}
+
+#  Give back every bucket with no timestamp inside the window. An empty
+#  bucket admits exactly what a new one does, so no answer changes. Runs
+#  when a new pair arrives and the number of buckets has reached sweep_at,
+#  which is then set to twice what is left, so the walk is paid for by the
+#  insertions since the last one.
+fn _safety_rate_sweep(e, cutoff) {
+    var ctx: i64[2];
+    ctx[0] = load64(e + 16);
+    ctx[1] = cutoff;
+    map_iter_ctx(load64(e + 16), &_safety_rate_sweep_one, &ctx);
+    var next = map_count(load64(e + 16)) * 2;
+    if (next < SAFETY_SWEEP_MIN) { next = SAFETY_SWEEP_MIN; }
+    store64(e + 24, next);
+    return 0;
+}
+
+#  An empty bucket for a pair not held yet; 0 when it cannot be allocated.
+fn _safety_rate_add(e, agent_id, rule, cutoff) {
+    if (map_count(load64(e + 16)) >= load64(e + 24)) { _safety_rate_sweep(e, cutoff); }
+    var fl = fl_allocator();
+    var key = _safety_rate_key(agent_id, rule);
+    if (key == 0) { return 0; }
+    var bucket = vec_new_a(fl);
+    if (bucket == 0) { fl_free(key); return _safety_alloc_failed(); }
+    if (map_set_a(fl, load64(e + 16), key, bucket) < 0) {
+        vec_free_a(fl, bucket);
+        fl_free(key);
+        return _safety_alloc_failed();
+    }
+    return bucket;
 }
 
 #  Sliding 60 s window per (agent, rule). Returns 1 and records the
@@ -1207,29 +1277,31 @@ fn _safety_rate_key(agent_id, rule) {
 #  window, else 0 without recording. Only admitted calls are stored,
 #  so a bucket holds at most max_per_minute timestamps (within the
 #  max_per_minute + 1 cap) and a flood of limited calls costs nothing.
-#  The lookup key is built on the stack; one is allocated only when a
-#  new bucket is inserted.
+#  The lookup key is built on the stack when it fits; a kept one is
+#  allocated only when a new bucket is inserted.
 fn _safety_rate_admit(e, agent_id, rule) {
     var kb[256];
-    var m = load64(e + 16);
     var key = &kb;
-    var bound = _safety_rate_key_bound(agent_id, rule);
-    if (bound > 256) {
-        key = _safety_alloc(bound);
+    var fits = 0;
+    if (_safety_rate_key_bound(agent_id, rule) <= 256) {
+        fits = 1;
+        _safety_rate_key_write(key, agent_id, rule);
+    }
+    else {
+        key = _safety_rate_key(agent_id, rule);
         if (key == 0) { return 0; }
     }
-    var klen = _safety_rate_key_write(key, agent_id, rule);
-    var bucket = map_get(m, key);
-    if (bucket == 0) {
-        var owned = _safety_dup_n(key, klen);
-        if (owned == 0) { return 0; }
-        bucket = vec_new();
-        map_set(m, owned, bucket);
-    }
+    var bucket = map_get(load64(e + 16), key);
+    if (fits == 0) { fl_free(key); }
+
     var now = clock_now_ns();
-    var n = _safety_prune_ts(bucket, now - 60000000000);
+    if (bucket == 0) {
+        bucket = _safety_rate_add(e, agent_id, rule, now - SAFETY_RATE_WINDOW_NS);
+        if (bucket == 0) { return 0; }
+    }
+    var n = _safety_prune_ts(bucket, now - SAFETY_RATE_WINDOW_NS);
     if (n >= safety_rule_int(rule)) { return 0; }
-    vec_push(bucket, now);
+    if (vec_push_a(fl_allocator(), bucket, now) < 0) { return _safety_alloc_failed(); }
     return 1;
 }
 
@@ -2212,8 +2284,58 @@ fn safety_engine_check_output(e, agent_id, output) {
     return v;
 }
 
+#  A copy of `s` for the violation log: 0 for a null `s`, "<unrecorded>"
+#  when it cannot be allocated.
+fn _safety_log_str(s) {
+    if (s == 0) { return 0; }
+    var own = _safety_dup_n(s, strlen(s));
+    if (own == 0) { return "<unrecorded>"; }
+    return own;
+}
+
+#  A copy of verdict `v` and its strings; 0 for a null `v`. The first field
+#  of a RateLimited verdict is a number.
+fn _safety_log_verdict(v) {
+    if (v == 0) { return 0; }
+    var own = alloc(32);
+    memcpy(own, v, 32);
+    var t = load64(v);
+    if (t == SV_BLOCKED || t == SV_REQUIRES_APPROVAL || t == SV_WARNING) {
+        store64(own + 8, _safety_log_str(load64(v + 8)));
+    }
+    store64(own + 16, _safety_log_str(load64(v + 16)));
+    return own;
+}
+
+#  Append a copy of violation `v`, with its strings and its verdict, to the
+#  log. A violation is made while a call is answered, so it may lie in memory
+#  the host takes back after the call, and the agent's score is read later.
+#  Returns 0, or -1 with nothing recorded when `v` is null or its agent id
+#  cannot be copied: without one it would count against nobody. Any other
+#  string that cannot be copied reads "<unrecorded>".
 fn safety_engine_record_violation(e, v) {
-    vec_push(load64(e + 8), v);
+    if (v == 0) { return 0 - 1; }
+    var k = _tron_keep_begin();
+    var rc = _safety_log_violation(load64(e + 8), v);
+    _tron_keep_end(k);
+    return rc;
+}
+
+fn _safety_log_violation(log, v) {
+    var agent = safety_violation_agent_id(v);
+    if (agent != 0) {
+        agent = _safety_dup_n(agent, strlen(agent));
+        if (agent == 0) { return 0 - 1; }
+    }
+    var own = safety_violation_new(
+        _safety_log_str(safety_violation_id(v)),
+        agent,
+        safety_violation_timestamp(v),
+        _safety_log_str(safety_violation_rule_id(v)),
+        _safety_log_str(safety_violation_action(v)),
+        _safety_log_verdict(safety_violation_verdict(v)),
+        safety_violation_severity(v));
+    vec_push(log, own);
     return 0;
 }
 

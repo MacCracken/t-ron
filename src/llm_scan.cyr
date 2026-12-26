@@ -469,7 +469,9 @@ fn _llm_build_request(scanner, body) {
     return (off, req);
 }
 
-#  Response buffer, reused across scans (t-ron is single-threaded).
+#  Response buffer, reused across scans (t-ron is single-threaded). On the
+#  freelist, not the heap: a host's alloc_reset or the scope of the first
+#  scan would take a heap block back.
 var _llm_resp_buf = 0;
 
 #  Connect, send the request, read the response until the peer closes.
@@ -483,7 +485,7 @@ fn _llm_exchange(fd, addr, port, tmo, req, req_len) {
     if (net_connect_nb(fd, addr, port, tmo * 1000) != 0) { return (0 - 1, "llm scan: connect failed"); }
     if (sock_send_all(fd, req, req_len) != req_len) { return (0 - 1, "llm scan: send failed"); }
 
-    if (_llm_resp_buf == 0) { _llm_resp_buf = alloc(LLM_SCAN_MAX_RESPONSE); }
+    if (_llm_resp_buf == 0) { _llm_resp_buf = fl_alloc(LLM_SCAN_MAX_RESPONSE); }
     var resp = _llm_resp_buf;
     if (resp == 0) { return (0 - 1, "llm scan: out of memory"); }
     var deadline = clock_now_ns() + tmo * 1000000000;

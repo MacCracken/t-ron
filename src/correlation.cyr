@@ -4,10 +4,15 @@
 #
 #  Flags when N distinct agents call the same tool within a time
 #  window. Per-tool state is a vec of (agent_id, timestamp_secs).
-#  Expired entries are pruned in place on each record.
+#  Expired entries are pruned in place on each record, and a tool whose
+#  entries have all expired is forgotten (see _corr_sweep), so the
+#  detector's memory follows the calls inside the window, not every tool
+#  and agent name it has ever seen.
 
 var CORR_DEFAULT_WINDOW_SECS = 60;
 var CORR_DEFAULT_THRESHOLD   = 3;
+#  The fewest tools tracked before a new one triggers a sweep.
+var CORR_SWEEP_MIN           = 64;
 
 #  ============================================================
 #  Call-record layout (16 bytes):
@@ -19,33 +24,42 @@ fn _corr_rec_agent(r) { return load64(r); }
 fn _corr_rec_ts(r)    { return load64(r + 8); }
 
 #  ============================================================
-#  CorrelationDetector (40 bytes):
+#  CorrelationDetector (48 bytes):
 #    +0   recent_calls  hashmap<tool_name cstring, vec<record ptr>>
 #    +8   window_secs   i64
 #    +16  threshold     i64
 #    +24  names         hashmap<cstring, owned cstring>  (intern table)
 #    +32  seen          vec, scratch for the distinct-agent count
+#    +40  sweep_at      i64, tools tracked when the next sweep is due
 #  ============================================================
 #
 #  Tool-name keys and record agent ids are owned copies from the intern
 #  table: the caller's strings may be freed or reused once
 #  correlation_record_and_check returns. One copy per distinct string, so
 #  two records name the same agent exactly when their pointers are equal.
+#  A copy counts its users (a bucket's key, a record's agent) in the 8
+#  bytes before it, and goes with the last one.
 #  Bucket values are never 0 (checked at creation), so one map_get
 #  answers both "present?" and "which?".
+#
+#  Everything but the detector itself is on the freelist: it is given back
+#  when it expires, and a host's allocation scope or alloc_reset does not
+#  reach it. The maps and vecs grow through the same allocator.
 
 fn correlation_detector_new() {
     return correlation_detector_with_config(CORR_DEFAULT_WINDOW_SECS, CORR_DEFAULT_THRESHOLD);
 }
 
 fn correlation_detector_with_config(window_secs, threshold) {
-    var d = alloc(40);
+    var d = alloc(48);
     if (d == 0) { return 0; }
-    store64(d,      map_new());
+    var fl = fl_allocator();
+    store64(d,      map_new_a(fl));
     store64(d + 8,  window_secs);
     store64(d + 16, threshold);
-    store64(d + 24, map_new());
-    store64(d + 32, vec_new());
+    store64(d + 24, map_new_a(fl));
+    store64(d + 32, vec_new_a(fl));
+    store64(d + 40, CORR_SWEEP_MIN);
     if (load64(d) == 0 || load64(d + 24) == 0 || load64(d + 32) == 0) { return 0; }
     return d;
 }
@@ -53,19 +67,108 @@ fn correlation_detector_with_config(window_secs, threshold) {
 fn correlation_window(d)    { return load64(d + 8); }
 fn correlation_threshold(d) { return load64(d + 16); }
 
-#  The detector's owned copy of `s`, made on first sight; 0 if the copy
-#  cannot be allocated.
-fn _corr_intern(d, s) {
+#  The detector's owned copy of `s`, made on first sight, with one more
+#  user; 0 if the copy cannot be allocated.
+fn _corr_name_take(d, s) {
     var names = load64(d + 24);
     var own = map_get(names, s);
-    if (own != 0) { return own; }
-    var n = strlen(s);
-    own = alloc(n + 1);
-    if (own == 0) { return 0; }
-    memcpy(own, s, n);
-    store8(own + n, 0);
-    map_set(names, own, own);
+    if (own == 0) {
+        var n = strlen(s);
+        var blk = fl_alloc(n + 9);
+        if (blk == 0) { return 0; }
+        own = blk + 8;
+        store64(blk, 0);
+        memcpy(own, s, n);
+        store8(own + n, 0);
+        if (map_set_a(fl_allocator(), names, own, own) < 0) { fl_free(blk); return 0; }
+    }
+    store64(own - 8, load64(own - 8) + 1);
     return own;
+}
+
+#  One user of the owned copy `own` is gone; the last one frees it.
+fn _corr_name_drop(d, own) {
+    var users = load64(own - 8) - 1;
+    store64(own - 8, users);
+    if (users > 0) { return 0; }
+    map_delete(load64(d + 24), own);
+    fl_free(own - 8);
+    return 0;
+}
+
+#  Drop the records of `bucket` older than `cutoff`, in place and in
+#  order. Returns one of them for reuse (its agent already dropped), or 0.
+fn _corr_prune(d, bucket, cutoff) {
+    var n = vec_len(bucket);
+    var w = 0;
+    var spare = 0;
+    var i = 0;
+    while (i < n) {
+        var r = vec_get(bucket, i);
+        if (_corr_rec_ts(r) >= cutoff) {
+            if (w != i) { vec_set(bucket, w, r); }
+            w = w + 1;
+        }
+        else {
+            _corr_name_drop(d, _corr_rec_agent(r));
+            if (spare == 0) { spare = r; }
+            else            { fl_free(r); }
+        }
+        i = i + 1;
+    }
+    vec_truncate(bucket, w);
+    return spare;
+}
+
+#  Sweep state handed to _corr_sweep_one by map_iter_ctx: {detector,
+#  cutoff}. Deleting the entry being visited is safe: map_delete moves
+#  nothing.
+fn _corr_sweep_one(ctx, tool, bucket) {
+    var d = load64(ctx);
+    var spare = _corr_prune(d, bucket, load64(ctx + 8));
+    if (spare != 0) { fl_free(spare); }
+    if (vec_len(bucket) > 0) { return 0; }
+    map_delete(load64(d), tool);
+    vec_free_a(fl_allocator(), bucket);
+    _corr_name_drop(d, tool);
+    return 0;
+}
+
+#  Forget every tool with no record at or after `cutoff`. While timestamps
+#  move forward such a tool counts zero agents, so forgetting it changes no
+#  answer. They can go back: the gate stamps a call with the wall clock, which
+#  may be set back, and a tron_check caller passes its own. A call stamped
+#  before a sweep then finds its tool's records gone, and an alert they would
+#  have made is missed.
+#
+#  Runs when a new tool arrives and the number tracked has reached sweep_at,
+#  which is then set to twice what is left, so the walk is paid for by the
+#  insertions since the last one.
+fn _corr_sweep(d, cutoff) {
+    var ctx: i64[2];
+    ctx[0] = d;
+    ctx[1] = cutoff;
+    map_iter_ctx(load64(d), &_corr_sweep_one, &ctx);
+    var next = map_count(load64(d)) * 2;
+    if (next < CORR_SWEEP_MIN) { next = CORR_SWEEP_MIN; }
+    store64(d + 40, next);
+    return 0;
+}
+
+#  An empty bucket for a tool not tracked yet; 0 if it cannot be allocated.
+fn _corr_bucket_new(d, tool_name, cutoff) {
+    if (map_count(load64(d)) >= load64(d + 40)) { _corr_sweep(d, cutoff); }
+    var fl = fl_allocator();
+    var key = _corr_name_take(d, tool_name);
+    if (key == 0) { return 0; }
+    var bucket = vec_new_a(fl);
+    if (bucket == 0) { _corr_name_drop(d, key); return 0; }
+    if (map_set_a(fl, load64(d), key, bucket) < 0) {
+        vec_free_a(fl, bucket);
+        _corr_name_drop(d, key);
+        return 0;
+    }
+    return bucket;
 }
 
 #  Record a call and return a reason cstring if the distinct-agent
@@ -80,39 +183,26 @@ fn correlation_record_and_check(d, agent_id, tool_name, ts_secs) {
 
     var bucket = map_get(m, tool_name);
     if (bucket == 0) {
-        var key = _corr_intern(d, tool_name);
-        if (key == 0) { return "coordinated access: detector state unavailable"; }
-        bucket = vec_new();
+        bucket = _corr_bucket_new(d, tool_name, cutoff);
         if (bucket == 0) { return "coordinated access: detector state unavailable"; }
-        map_set(m, key, bucket);
     }
-    var agent = _corr_intern(d, agent_id);
+    #  Taken before the prune, which may drop this agent's last record.
+    var agent = _corr_name_take(d, agent_id);
     if (agent == 0) { return "coordinated access: detector state unavailable"; }
 
-    #  Prune expired entries in place (keep ts >= cutoff, in order). The
-    #  first expired record is reused for this call, so a bucket in steady
-    #  state allocates nothing -- no new vec, no new record, per call.
-    var n = vec_len(bucket);
-    var w = 0;
-    var spare = 0;
-    var i = 0;
-    while (i < n) {
-        var r = vec_get(bucket, i);
-        if (_corr_rec_ts(r) >= cutoff) {
-            if (w != i) { vec_set(bucket, w, r); }
-            w = w + 1;
-        }
-        elif (spare == 0) { spare = r; }
-        i = i + 1;
+    #  The first expired record is reused for this call, so a bucket in
+    #  steady state allocates nothing -- no new vec, no new record, per call.
+    var rec = _corr_prune(d, bucket, cutoff);
+    if (rec == 0) { rec = fl_alloc(16); }
+    if (rec != 0) {
+        store64(rec,     agent);
+        store64(rec + 8, ts_secs);
+        if (vec_push_a(fl_allocator(), bucket, rec) < 0) { fl_free(rec); rec = 0; }
     }
-    vec_truncate(bucket, w);
-    if (spare == 0) {
-        spare = alloc(16);
-        if (spare == 0) { return "coordinated access: detector state unavailable"; }
+    if (rec == 0) {
+        _corr_name_drop(d, agent);
+        return "coordinated access: detector state unavailable";
     }
-    store64(spare,     agent);
-    store64(spare + 8, ts_secs);
-    vec_push(bucket, spare);
 
     var distinct = _corr_count_distinct_agents(d, bucket, threshold);
     if (distinct >= threshold) {
@@ -125,7 +215,8 @@ fn correlation_record_and_check(d, agent_id, tool_name, ts_secs) {
 #  caller asks whether the threshold is met, not by how much, so the cost
 #  is O(len * limit) rather than O(len * distinct). Agent ids are
 #  interned, so identity is pointer equality. The `seen` scratch vec is
-#  reused across calls.
+#  reused across calls; if it cannot grow, the answer is `limit` (fail
+#  closed).
 fn _corr_count_distinct_agents(d, bucket, limit) {
     var seen = load64(d + 32);
     vec_truncate(seen, 0);
@@ -140,7 +231,9 @@ fn _corr_count_distinct_agents(d, bucket, limit) {
             if (vec_get(seen, j) == a) { dup = 1; j = sn; }
             else { j = j + 1; }
         }
-        if (dup == 0) { vec_push(seen, a); }
+        if (dup == 0) {
+            if (vec_push_a(fl_allocator(), seen, a) < 0) { return limit; }
+        }
         i = i + 1;
     }
     return vec_len(seen);

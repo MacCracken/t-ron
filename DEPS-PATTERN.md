@@ -76,11 +76,12 @@ That command lands `dist/t-ron.cyr`. Run it:
 ## What's in the bundle
 
 `cyrius distlib` concatenates every file in `cyrius.cyml`'s
-`[lib] modules` array in declaration order. For t-ron 2.1.3+
-that's 18 files, in this order:
+`[lib] modules` array in declaration order. Since t-ron 2.2.3
+that's 19 files, in this order:
 
 ```
 src/error.cyr
+src/json_text.cyr
 src/gate.cyr
 src/policy.cyr
 src/rate.cyr
@@ -129,7 +130,7 @@ sidecar listing the stdlib leaves the fold needs in scope. Since
 cyrius 6.5.x, `cyrius deps` reads that sidecar and resolves the whole
 tree itself — stdlib *and* t-ron's own named deps. Since 6.6.18 the
 sidecar holds exactly the leaves `distlib`'s compile-verify proves the
-bundle needs — `regex`, `net`, `syscalls` at 2.2.4, mirrored by a
+bundle needs — `regex`, `net`, `syscalls` at 2.2.6, mirrored by a
 `# Requires` include block at the top of `dist/t-ron.cyr` — and the
 named deps' own `# Requires` blocks supply the rest. A consumer
 therefore declares only:
@@ -137,17 +138,17 @@ therefore declares only:
 ```toml
 [deps.t-ron]
 git = "https://github.com/MacCracken/t-ron.git"
-tag = "2.2.4"
+tag = "2.2.6"
 modules = ["dist/t-ron.cyr"]
 ```
 
-⚠️ **t-ron 2.2.x needs cyrius ≥ 6.7.2 in the consumer**, because its
-bote-core dep does. Measured at 2.2.0 and again at 2.2.1: a consumer
-pinned at 6.6.20 fails to build; at 6.7.2 it builds and runs. bote
-3.8.x states "Minimum cyrius: 6.7.13", but for its full `dist/bote.cyr`;
-the `dist/bote-core.cyr` profile t-ron takes compiles from 6.7.2.
+⚠️ **t-ron 2.2.6 needs cyrius ≥ 6.7.21 in the consumer**, for the
+stdlib functions it and bote-core 3.9.0 call (`alloc_push`,
+`fl_allocator`, `map_iter_ctx`). Measured at 2.2.6: a consumer pinned at
+6.7.20 fails to build, naming them; at 6.7.21, 6.7.22 and 6.7.24 it
+builds and runs. t-ron 2.2.0–2.2.5 needed 6.7.2.
 
-✅ **Re-verified at 2.2.4** (cyrius 6.7.18, bote-core 3.8.9), not assumed: a
+✅ **Re-verified at 2.2.6** (cyrius 6.7.24, bote-core 3.9.0), not assumed: a
 clean-room project declaring only the block above — with no sibling
 checkouts, so every transitive dep is cloned at its tag, and t-ron
 itself supplied through a `path` override because the tag did not
@@ -158,6 +159,11 @@ plus `majra` (via bote) and `patra` (via libro), with the stdlib
 coming from the sidecar and the deps' `# Requires` blocks. It
 then compiles against `dist/t-ron.cyr` and executes, returning a
 correct `deny` verdict for `ark_install` from an unregistered agent.
+
+⚠️ **A cyrius this new names a mismatch and compiles through it.** The
+cyrius 6.7.24 snapshot carries sigil 3.14.9 and t-ron pins 3.14.10, so
+`cyrius deps` prints `sigil 3.14.9 (wanted by libro) not used`. That is a
+note, not an error: t-ron's tag is what gets compiled.
 
 ⚠️ **The sidecar shrank from 29 leaves to 3 at 2.1.12.** Through 2.1.11
 it was a copy of t-ron's whole `[deps] stdlib`, so `cyrius deps`
@@ -219,6 +225,19 @@ against the toolchain stdlib directory itself (`ci.yml` → "Dist
 sidecar validity gate"), which is mutation-tested: re-adding the
 `bote-core` line turns it red.
 
+## A host that takes memory back
+
+A host may run a call inside an allocation scope of its own
+(`alloc_push` / `alloc_pop`) and rewind the arena afterwards. From 2.2.6
+nothing a later call reads is lost with it; before, t-ron answered wrong
+or crashed on the next call. What the call returns (the verdict, its
+reason, the response) goes with the arena, and what a constructor returns
+is yours to build outside it. The arena has to be one that grows
+(`arena_allocator_growable`), and `alloc_reset` is no substitute: it ends
+the TRon as well. The
+[integration guide](docs/guides/integration.md#giving-a-calls-memory-back)
+has the rules and the numbers.
+
 ## The reference — bote and libro
 
 Two upstream first-party libraries with the same contract:
@@ -226,7 +245,7 @@ Two upstream first-party libraries with the same contract:
 - `~/Repos/libro/dist/libro.cyr` — single-file bundle, committed.
   See `libro/DEPS-PATTERN.md` (this file is modelled on it).
 - `~/Repos/bote/dist/bote.cyr` — single-file bundle, committed.
-  bote's `cyrius.cyml [lib] modules` lists 23 source files;
+  bote's `cyrius.cyml [lib] modules` lists its source files;
   `dist/bote.cyr` is what daimon / phylax / sutra / jalwa / rasa
   / mneme pull.
 

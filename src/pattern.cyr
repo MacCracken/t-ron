@@ -139,8 +139,16 @@ fn _pat_valid_hour(h) {
 }
 
 #  Record a tool call. `call` is a ToolCall pointer (see gate.cyr).
-#  Returns 0, or -1 if the per-agent state could not be allocated.
+#  Returns 0, or -1 if the per-agent state could not be allocated. The
+#  state is made outside any allocation scope of the host's.
 fn pattern_record(pa, call) {
+    var k = _tron_keep_begin();
+    var rc = _pat_record(pa, call);
+    _tron_keep_end(k);
+    return rc;
+}
+
+fn _pat_record(pa, call) {
     var agent = tool_call_agent_id(call);
     var tool  = _pat_intern(pa, tool_call_tool_name(call));
     if (tool == 0) { return 0 - 1; }
@@ -203,47 +211,22 @@ fn _pat_check_enumeration(hist) {
 #  union over both, preserving the count-based escalation
 #  detector's behaviour at the wire level.
 
-var _pat_recon       = 0;
-var _pat_recon_n     = 2;
-var _pat_mutation    = 0;
-var _pat_mutation_n  = 2;
-
-fn _pat_init_sensitive() {
-    if (_pat_recon != 0) { return 0; }
-    var r = alloc(_pat_recon_n * 8);
-    store64(r +  0, "aegis_");
-    store64(r +  8, "phylax_");
-    _pat_recon = r;
-    var m = alloc(_pat_mutation_n * 8);
-    store64(m +  0, "ark_install");
-    store64(m +  8, "ark_remove");
-    _pat_mutation = m;
-    return 0;
-}
-
 fn _pat_starts_with(s, prefix) {
     var pn = strlen(prefix);
     if (strlen(s) < pn) { return 0; }
     return memeq(s, prefix, pn);
 }
 
-fn _pat_match_any(tool_name, table, n) {
-    var i = 0;
-    while (i < n) {
-        if (_pat_starts_with(tool_name, load64(table + i * 8)) == 1) { return 1; }
-        i = i + 1;
-    }
+fn _pat_is_recon(tool_name) {
+    if (_pat_starts_with(tool_name, "aegis_") == 1)  { return 1; }
+    if (_pat_starts_with(tool_name, "phylax_") == 1) { return 1; }
     return 0;
 }
 
-fn _pat_is_recon(tool_name) {
-    _pat_init_sensitive();
-    return _pat_match_any(tool_name, _pat_recon, _pat_recon_n);
-}
-
 fn _pat_is_mutation(tool_name) {
-    _pat_init_sensitive();
-    return _pat_match_any(tool_name, _pat_mutation, _pat_mutation_n);
+    if (_pat_starts_with(tool_name, "ark_install") == 1) { return 1; }
+    if (_pat_starts_with(tool_name, "ark_remove") == 1)  { return 1; }
+    return 0;
 }
 
 fn _pat_is_sensitive(tool_name) {

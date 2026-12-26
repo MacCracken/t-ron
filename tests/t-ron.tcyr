@@ -23,15 +23,11 @@ include "lib/sakshi.cyr"
 # carve; standalone modules retired from the 6.1.35+ snapshot). (2.1.6)
 include "lib/bayan.cyr"
 include "lib/net.cyr"
-# atomic/thread/thread_local before sigil — sigil 3.7.14's serial hash
-# path self-installs a TLS scratch bank (thread_local_get) and its
-# parallel batch verify spawns thread workers; missing these, libro's
-# chain_append SHA-256 SIGILLs at first crypto use. (2.1.5; reaffirmed 2.1.6)
+# atomic / thread / thread_local and ct / keccak / random before sigil, as in
+# src/main.cyr.
 include "lib/atomic.cyr"
 include "lib/thread.cyr"
 include "lib/thread_local.cyr"
-# ct/keccak/random before sigil — sigil 3.7.14 ML-DSA + AES-GCM
-# reference ct_eq_bytes_lens / _keccak_* / random_bytes; cyrius is single-pass.
 include "lib/ct.cyr"
 include "lib/keccak.cyr"
 include "lib/random.cyr"
@@ -1383,13 +1379,12 @@ fn test_tool_results_escape() {
     var t = tron_new(_permissive_config());
     tools_bind(t);
 
-    #  jsonx_get_str hands tron_risk the undecoded body a\"b\\c; that is the
-    #  id it scores, so that is the id it must echo.
+    #  The id a"b\c, as JSON spells it. That is the id scored, and echoed.
     var r = tron_risk_handler("{\"agent_id\":\"a\\\"b\\\\c\"}", 0);
     assert_eq(jsonx_valid(r, strlen(r)), 1, "risk: result is JSON");
     var ri = _t_result_text(r);
     assert_eq(jsonx_valid(ri, strlen(ri)), 1, "risk: text is JSON");
-    assert_eq(streq(_t_json_unescape(jsonx_get_str(ri, "agent_id")), "a\\\"b\\\\c"),
+    assert_eq(streq(_t_json_unescape(jsonx_get_str(ri, "agent_id")), "a\"b\\c"),
         1, "risk: echoes the id it scored");
 
     #  The gate records ids as raw bytes, so tron_audit sees them unescaped.
@@ -1404,6 +1399,38 @@ fn test_tool_results_escape() {
         1, "audit: agent_id round-trips");
     assert_eq(streq(_t_json_unescape(jsonx_get_str(ev, "tool_name")), "to\"ol"),
         1, "audit: tool_name round-trips");
+    return 0;
+}
+
+#  1 when tron_audit, given `args`, answers with an event of team/web.
+fn _t_audit_names_team(args) {
+    var text = _t_result_text(tron_audit_handler(args, 0));
+    if (streq(text, "[]") == 1) { return 0; }
+    return streq(_t_json_unescape(jsonx_get_str(_t_first_elem(text), "agent_id")), "team/web");
+}
+
+fn _t_risk_level(args) {
+    return jsonx_get_str(_t_result_text(tron_risk_handler(args, 0)), "risk_level");
+}
+
+fn test_tool_args_decoded() {
+    test_group("tools: an agent_id counts as the string it spells");
+    var t = tron_new(tron_config_default());
+    tools_bind(t);
+    var i = 0;
+    while (i < 5) { tron_check(t, _mk_call_now("team/web", "x")); i = i + 1; }
+    tron_check(t, _mk_call_now("other", "x"));
+    #  One JSON value in three spellings.
+    assert_eq(streq(_t_risk_level("{\"agent_id\":\"team/web\"}"), "critical"), 1, "risk: as is");
+    assert_eq(streq(_t_risk_level("{\"agent_id\":\"team\\/web\"}"), "critical"), 1, "risk: an escaped slash");
+    assert_eq(streq(_t_risk_level("{\"agent_id\":\"te\\u0061m/web\"}"), "critical"), 1, "risk: an escaped letter");
+    assert_eq(_t_audit_names_team("{\"agent_id\":\"team/web\"}"), 1, "audit: as is");
+    assert_eq(_t_audit_names_team("{\"agent_id\":\"team\\/web\"}"), 1, "audit: an escaped slash");
+    assert_eq(_t_audit_names_team("{\"agent_id\":\"te\\u0061m/web\"}"), 1, "audit: an escaped letter");
+    #  Other strings stay other strings.
+    assert_eq(streq(_t_risk_level("{\"agent_id\":\"team\\\\/web\"}"), "low"), 1, "risk: an escaped backslash is a backslash");
+    assert_eq(streq(_t_risk_level("{\"agent_id\":\"team/web\\u0000x\"}"), "low"), 1, "risk: a NUL does not end the id");
+    assert_eq(_t_audit_names_team("{\"agent_id\":\"team/web\\u0000x\"}"), 0, "audit: nor there");
     return 0;
 }
 
@@ -1769,6 +1796,22 @@ fn test_policy_tool_refuses_comment_only() {
     return 0;
 }
 
+fn test_policy_tool_loads_json() {
+    test_group("tools: tron_policy loads a policy sent as JSON");
+    var t = tron_new(tron_config_default());
+    tron_load_policy(t, "[agent.\"keep\"]\nallow = [\"x\"]\n");
+    tools_bind(t);
+    #  As a JSON client writes it: every quote and line end of the TOML escaped.
+    var res = tron_policy_handler(
+        "{\"toml\":\"[agent.\\\"new\\\"]\\nallow = [\\\"y_*\\\"]\\n\"}", 0);
+    assert_eq(streq(res, "{\"content\":[{\"type\":\"text\",\"text\":\"policy reloaded successfully\"}]}"), 1, "reported as loaded");
+    var k1, r1 = policy_check(tron_policy(t), "new", "y_1");
+    assert_eq(k1, PR_ALLOW, "the new policy is in force");
+    var k2, r2 = policy_check(tron_policy(t), "keep", "x");
+    assert_eq(k2, PR_UNKNOWN_AGENT, "the old one is replaced");
+    return 0;
+}
+
 fn test_identifier_scan_bounded() {
     test_group("gate: an identifier is read no further than its cap");
     var page = 4096;
@@ -1810,6 +1853,23 @@ fn test_gate_duplicate_name_refused() {
     if (resp_error_obj(resp) == 0) { return 0; }
     assert_eq(rpc_err_code(resp_error_obj(resp)), 0 - 32600, "an invalid request (bote >= 3.8.6)");
     assert_eq(_t_ran_read + _t_ran_delete, 0, "no handler ran");
+    return 0;
+}
+
+fn test_unrecorded_call_flagged() {
+    test_group("tron: a call the pattern analyzer cannot record is flagged");
+    var t = tron_new(tron_config_default());
+    tron_load_policy(t, "[agent.\"a\"]\nallow = [\"*\"]\n");
+    var c = tool_call_new("a", "x", "{}", 1700000000);
+    var saved = ALLOC_MAX;
+    ALLOC_MAX = PAT_HOUR_BLOCK - 1;        #  of all a check allocates, only the hour block is refused
+    var v = tron_check(t, c);
+    ALLOC_MAX = saved;
+    assert_eq(verdict_kind(v), VK_FLAG, "flagged");
+    if (verdict_kind(v) != VK_FLAG) { return 0; }
+    assert_eq(streq(verdict_reason(v), "anomalous pattern: analyzer state unavailable"), 1, "and says why");
+    assert_eq(audit_total_count(tron_audit(t)), 1, "and audited");
+    assert_eq(verdict_kind(tron_check(t, c)), VK_ALLOW, "allowed once memory is back");
     return 0;
 }
 
@@ -1862,6 +1922,339 @@ fn test_alloc_failure_fails_closed() {
     assert_eq(streq(security_event_agent_id(ev), "<unrecorded>"), 1, "audit event still logged");
     assert_eq(sp, 0, "signature path: 0");
     assert_eq(streq(rpc_err_message(resp_error_obj(dr)), "security: denied"), 1, "deny response falls back");
+    return 0;
+}
+
+fn test_rate_refused_key() {
+    test_group("rate: a pair whose bucket cannot be made is refused");
+    var r = rate_limiter_new();
+    var agent = _t_run(97, 200);
+    var tool = _t_run(98, 200);
+    var saved = ALLOC_MAX;
+    ALLOC_MAX = 300;                       #  the 402-byte key fails; the bucket itself still fits
+    var first = rate_limiter_check(r, agent, tool);
+    ALLOC_MAX = saved;
+    assert_eq(first, 0, "refused");
+    assert_eq(map_count(load64(r)), 0, "and no bucket is held");
+    assert_eq(rate_limiter_check(r, agent, tool), 1, "admitted once memory is back");
+    return 0;
+}
+
+fn test_policy_copies_strings() {
+    test_group("policy: the engine keeps its own copy of ids and patterns");
+    var e = tron_policy_engine_new();
+    var agent = _t_copy("agent-1");
+    var pattern = _t_copy("file_*");
+    policy_grant(e, agent, pattern);
+    memcpy(pattern, "rm_*", 5);
+    policy_revoke(e, agent, pattern);
+    memcpy(agent, "agent-2", 8);
+    memcpy(pattern, "xx", 3);
+    var k1, r1 = policy_check(e, "agent-1", "file_read");
+    var k2, r2 = policy_check(e, "agent-1", "rm_all");
+    var k3, r3 = policy_check(e, "agent-2", "file_read");
+    assert_eq(k1, PR_ALLOW, "the grant stands after its buffer is reused");
+    assert_eq(k2, PR_DENY, "and the denial");
+    assert_eq(k3, PR_UNKNOWN_AGENT, "for the agent they named, and no other");
+    return 0;
+}
+
+fn test_policy_add_refused() {
+    test_group("policy: a pattern that cannot be stored is reported and changes nothing");
+    var e = tron_policy_engine_new();
+    policy_grant(e, "known", "x");
+    var known = policy_get(e, "known");
+    var long = _t_run(97, 4000);
+    var saved = ALLOC_MAX;
+    ALLOC_MAX = 3000;                      #  4000-byte copies fail; small ones still succeed
+    var g = policy_grant(e, "new", long);
+    var r = policy_revoke(e, "new", long);
+    var a = policy_revoke(e, long, "x");
+    var p = policy_get_or_create(e, long);
+    var al = agent_policy_add_allow(known, long);
+    var de = agent_policy_add_deny(known, long);
+    ALLOC_MAX = saved;
+    assert_eq(g, 0 - 1, "grant");
+    assert_eq(r, 0 - 1, "revoke");
+    assert_eq(a, 0 - 1, "revoke, for the agent id");
+    assert_eq(p, 0, "get or create");
+    assert_eq(al, 0 - 1, "add allow");
+    assert_eq(de, 0 - 1, "add deny");
+    assert_eq(map_count(policy_engine_agents(e)), 1, "no agent was made");
+    assert_eq(vec_len(agent_policy_allow(known)) + vec_len(agent_policy_deny(known)), 1, "no pattern was added");
+    assert_eq(policy_revoke(e, "known", 0), 0 - 1, "a null pattern is refused too");
+    assert_eq(agent_policy_add_deny(known, 0), 0 - 1, "at either call");
+    assert_eq(policy_revoke(e, "known", "y"), 0, "0 when it is stored");
+    assert_eq(agent_policy_add_deny(known, "z"), 0, "at either call");
+    var k1, r1 = policy_check(e, "known", "y");
+    var k2, r2 = policy_check(e, "known", "z");
+    assert_eq(k1 + k2, PR_DENY + PR_DENY, "and in force");
+    return 0;
+}
+
+#  ---- allocation scopes ------------------------------------------------
+#
+#  A host's arena around one call. _t_host_done takes the arena back and
+#  writes over all of it, as the host's next request would, so whatever a
+#  call left there for a later one is gone.
+
+var _T_HOST_BYTES = 1048576;
+var _t_host = 0;
+
+fn _t_host_call() {
+    if (_t_host == 0) { _t_host = arena_allocator(_T_HOST_BYTES); }
+    alloc_push(_t_host);
+    return 0;
+}
+
+fn _t_host_done() {
+    alloc_pop();
+    reset_via(_t_host);
+    memset(alloc_via(_t_host, _T_HOST_BYTES), 0x41, _T_HOST_BYTES);
+    reset_via(_t_host);
+    return 0;
+}
+
+#  A copy of `s` where alloc() puts it: in a scope, the host's arena, as a
+#  string read out of a request is.
+fn _t_copy(s) {
+    var n = strlen(s) + 1;
+    var b = alloc(n);
+    memcpy(b, s, n);
+    return b;
+}
+
+#  tron_check inside a host's arena: (verdict kind, deny code).
+fn _t_scoped_check(t, agent, tool, params) {
+    _t_host_call();
+    var v = tron_check(t, tool_call_new(agent, tool, params, 1700000000000000000));
+    var k = verdict_kind(v);
+    var c = verdict_code(v);
+    _t_host_done();
+    return (k, c);
+}
+
+fn test_scope_rate_state() {
+    test_group("scope: rate buckets and overrides outlive the host's arena");
+    var t = tron_new(tron_config_default());
+    #  Overrides for 20 agents, loaded inside a scope: the map grows there.
+    var toml = alloc(4096);
+    var off = 0;
+    var i = 0;
+    while (i < 20) {
+        off = _tron_put(toml, off, "[agent.\"a");
+        off = _tron_put_int(toml, off, i);
+        off = _tron_put(toml, off, "\"]\nallow = [\"x\"]\n[agent.\"a");
+        off = _tron_put_int(toml, off, i);
+        off = _tron_put(toml, off, "\".rate_limit]\ncalls_per_minute = 2\n");
+        i = i + 1;
+    }
+    store8(toml + off, 0);
+    _t_host_call();
+    var rc = tron_load_policy(t, toml);
+    _t_host_done();
+    assert_eq(rc, TRON_ERR_NONE, "loaded inside a scope");
+    assert_eq(map_get(rate_limiter_agent_rates(tron_rate(t)), "a19"), 2, "the last override is held");
+    var k1, c1 = _t_scoped_check(t, "a19", "x", "{}");
+    var k2, c2 = _t_scoped_check(t, "a19", "x", "{}");
+    var k3, c3 = _t_scoped_check(t, "a19", "x", "{}");
+    assert_eq(k1, VK_ALLOW, "first call");
+    assert_eq(k2, VK_ALLOW, "second call");
+    assert_eq(k3, VK_DENY, "third call denied");
+    assert_eq(c3, DENY_RATE_LIMITED, "by the rate limit");
+    #  40 tools: the bucket map grows inside the scopes.
+    var r = rate_limiter_new();
+    var tool = alloc(16);
+    i = 0;
+    while (i < 40) {
+        store8(tool + _tron_put_int(tool, _tron_put(tool, 0, "t"), i), 0);
+        _t_host_call();
+        rate_limiter_check(r, "a", tool);
+        _t_host_done();
+        i = i + 1;
+    }
+    assert_eq(map_count(rate_limiter_buckets(r)), 40, "40 buckets");
+    assert_eq((map_get(rate_limiter_buckets(r), "a\x1ft0") != 0), 1, "the first is found");
+    assert_eq((map_get(rate_limiter_buckets(r), "a\x1ft39") != 0), 1, "the last is found");
+    _t_host_call();
+    rate_limiter_set_rate(r, "b", 7);
+    rate_limiter_clear_rates(r);
+    rate_limiter_set_rate(r, "b", 9);
+    _t_host_done();
+    assert_eq(map_get(rate_limiter_agent_rates(r), "b"), 9, "an override set after a clear is held");
+    return 0;
+}
+
+fn test_scope_policy_state() {
+    test_group("scope: a policy built inside a scope outlives it");
+    var e = tron_policy_engine_new();
+    _t_host_call();
+    policy_engine_clear(e);
+    #  Every id and pattern is in the arena too, as a request's strings are.
+    var i = 0;
+    while (i < 20) {
+        policy_grant(e, _t_copy("agent-1"), _t_copy("none_*"));
+        policy_revoke(e, _t_copy("agent-1"), _t_copy("none_*"));
+        i = i + 1;
+    }
+    policy_grant(e, _t_copy("agent-1"), _t_copy("file_*"));
+    policy_revoke(e, _t_copy("agent-1"), _t_copy("file_delete"));
+    var p = policy_get_or_create(e, _t_copy("agent-2"));
+    agent_policy_add_allow(p, _t_copy("file_*"));
+    agent_policy_add_deny(p, _t_copy("file_delete"));
+    _t_host_done();
+    var k1, r1 = policy_check(e, "agent-1", "file_read");
+    var k2, r2 = policy_check(e, "agent-1", "file_delete");
+    var k3, r3 = policy_check(e, "agent-2", "file_read");
+    var k4, r4 = policy_check(e, "agent-2", "file_delete");
+    assert_eq(k1, PR_ALLOW, "granted");
+    assert_eq(k2, PR_DENY, "revoked");
+    assert_eq(k3, PR_ALLOW, "granted on the agent's own policy");
+    assert_eq(k4, PR_DENY, "revoked there");
+    assert_eq(map_count(policy_engine_agents(e)), 2, "two agents");
+    return 0;
+}
+
+fn test_scope_history_state() {
+    test_group("scope: call histories and correlation windows outlive the host's arena");
+    var c = tron_config_default();
+    tron_config_set_enable_correlation(c, 1);
+    var t = tron_new(c);
+    tron_load_policy(t, "[agent.\"a\"]\nallow = [\"*\"]\n[agent.\"b\"]\nallow = [\"*\"]\n[agent.\"d\"]\nallow = [\"*\"]\n");
+    var k1, c1 = _t_scoped_check(t, "a", "aegis_status", "{}");
+    var k2, c2 = _t_scoped_check(t, "a", "file_read", "{}");
+    var k3, c3 = _t_scoped_check(t, "a", "ark_install", "{}");
+    assert_eq(k1 + k2, VK_ALLOW + VK_ALLOW, "recon and a benign call pass");
+    assert_eq(k3, VK_FLAG, "the mutation after the recon is flagged");
+    #  40 calls: the history grows inside the scopes, and the hour counts add up.
+    var i = 0;
+    while (i < 40) { _t_scoped_check(t, "b", "file_read", "{}"); i = i + 1; }
+    assert_eq(vec_len(map_get(pattern_history(tron_pattern(t)), "b")), 40, "40 calls held");
+    assert_eq(streq(vec_get(map_get(pattern_history(tron_pattern(t)), "b"), 0), "file_read"), 1, "the first by name");
+    var hours = map_get(pattern_hourhist(tron_pattern(t)), "b");
+    assert_eq(load64(hours + _pat_hour_from_ns(1700000000000000000) * 8), 40, "40 in their hour");
+    #  "file_read" now has two agents inside the window; a third trips it.
+    var k4, c4 = _t_scoped_check(t, "d", "file_read", "{}");
+    assert_eq(k4, VK_FLAG, "third distinct agent flagged");
+    return 0;
+}
+
+fn test_scope_audit_state() {
+    test_group("scope: audit events and the libro chain outlive the host's arena");
+    var t = tron_new(tron_config_default());
+    tron_load_policy(t, "[agent.\"web-agent\"]\nallow = [\"tarang_*\"]\n");
+    var i = 0;
+    while (i < 40) {
+        var k, code = _t_scoped_check(t, "web-agent", "tarang_probe", "{\"cmd\":\"x; rm -rf /\"}");
+        assert_eq(code, DENY_INJECTION_DETECTED, "an injection is denied every time");
+        i = i + 1;
+    }
+    var a = tron_audit(t);
+    assert_eq(audit_chain_len(a), 40, "40 libro entries");
+    assert_eq(audit_verify_chain(a), 0, "the chain verifies");
+    var ev = vec_get(audit_recent(a, 40), 39);
+    assert_eq(streq(security_event_agent_id(ev), "web-agent"), 1, "the oldest event's agent");
+    assert_eq(streq(security_event_tool_name(ev), "tarang_probe"), 1, "its tool");
+    assert_eq(streq(security_event_reason(ev), "injection detected: shell injection pattern"), 1, "its reason");
+    return 0;
+}
+
+fn test_scope_gate_dispatch() {
+    test_group("scope: security_gate_dispatch inside a host's arena");
+    var tron = tron_new(tron_config_default());
+    tron_load_policy(tron, "[agent.\"web-agent\"]\nallow = [\"file_*\", \"tron_policy\"]\n");
+    var reg = tool_registry_new();
+    registry_register(reg, tool_def_new("file_read", "Read a file",
+        schema_new("object", vec_new(), vec_new())));
+    registry_register(reg, vec_get(tron_tool_defs(), 3));
+    var d = dispatcher_new(reg);
+    dispatcher_handle(d, "file_read", &_t_read_handler);
+    var g = security_gate_new(tron, d);
+    security_gate_register_tool_handlers(g);
+    var i = 0;
+    while (i < 5) {
+        _t_ran_read = 0;
+        _t_host_call();
+        var ok = security_gate_dispatch(g, _tool_call_req("file_read", "{}"), "web-agent");
+        var ok_err = resp_error_obj(ok);
+        _t_host_done();
+        assert_eq(ok_err, 0, "allowed call answered");
+        assert_eq(_t_ran_read, 1, "its handler ran");
+        _t_host_call();
+        var no = security_gate_dispatch(g, _tool_call_req("file_read", "{\"q\":\"${Runtime.exec}\"}"), "web-agent");
+        var no_code = 0;
+        if (resp_error_obj(no) != 0) { no_code = rpc_err_code(resp_error_obj(no)); }
+        _t_host_done();
+        assert_eq(no_code, SECURITY_DENIED_CODE, "injection denied");
+        i = i + 1;
+    }
+    #  A policy a client loads through the tron_policy tool stays loaded.
+    _t_host_call();
+    security_gate_dispatch(g, _tool_call_req("tron_policy",
+        "{\"toml\":\"[agent.\\\"late\\\"]\\nallow = [\\\"y_*\\\"]\"}"), "web-agent");
+    _t_host_done();
+    var k, r = policy_check(tron_policy(tron), "late", "y_1");
+    assert_eq(k, PR_ALLOW, "tron_policy's policy is held");
+    assert_eq(audit_verify_chain(tron_audit(tron)), 0, "the chain verifies");
+    return 0;
+}
+
+fn test_scope_limit() {
+    test_group("scope: with 16 scopes open, t-ron closes none of the host's");
+    var opened = 0;
+    while (alloc_push(default_alloc()) == 0) { opened = opened + 1; }
+    var k = _tron_keep_begin();
+    _tron_keep_end(k);
+    var closed = 0;
+    while (alloc_pop() == 0) { closed = closed + 1; }
+    assert_eq(opened, 16, "16 may be open");
+    assert_eq(k, 0 - 1, "a 17th is refused");
+    assert_eq(closed, 16, "and all 16 were still the host's to close");
+    return 0;
+}
+
+fn test_audit_chain_owns_agent_id() {
+    test_group("audit: a libro entry keeps its own copy of the agent id");
+    var a = audit_logger_new();
+    var agent = alloc(16);
+    memcpy(agent, "agent-1", 8);
+    audit_log(a, tool_call_new(agent, "tarang_probe", "{}", 0), verdict_allow());
+    memcpy(agent, "agent-2", 8);
+    assert_eq(audit_verify_chain(a), 0, "the chain verifies after the caller reuses its buffer");
+    var e = vec_get(chain_entries(audit_chain(a)), 0);
+    assert_eq(str_eq_cstr(entry_agent_id(e), "agent-1"), 1, "and names the agent that called");
+    return 0;
+}
+
+#  Runs last: alloc_reset ends every block the tests above made.
+fn test_reset_keeps_scanner() {
+    test_group("reset: the scanner and the allow verdict outlive alloc_reset");
+    scanner_scan("{\"a\":\"\\u0041\"}");             #  tables and scratch in use
+    verdict_allow();
+    _t_host = 0;
+    var span = alloc_used();
+    alloc_reset();
+    #  From here the heap is handed out again: `mine` lies where every block
+    #  of this run was, and nothing below may read or write it.
+    var mine = alloc(span);
+    memset(mine, 0x41, span);
+    assert_eq(scanner_scan("{\"a\":\"hello world\"}"), 0, "clean text is clean");
+    assert_eq(streq(scanner_scan("{\"a\":\"x; rm -rf /\"}"), "shell injection pattern"), 1, "shell");
+    assert_eq(streq(scanner_scan("{\"a\":\"1 UNION SELECT 2\"}"), "SQL injection pattern"), 1, "SQL");
+    assert_eq(streq(scanner_scan("{\"a\":\"{{config}}\"}"), "template injection pattern"), 1, "template {{ }}");
+    assert_eq(streq(scanner_scan("{\"a\":\"${Runtime}\"}"), "template injection pattern"), 1, "template ${ }");
+    assert_eq(streq(scanner_scan("{\"a\":\"x\\u003b rm -rf /\"}"), "shell injection pattern"), 1, "escaped shell");
+    assert_eq(verdict_kind(verdict_allow()), VK_ALLOW, "allow is still allow");
+    var i = 0;
+    var same = 1;
+    while (i < span) { if (load8(mine + i) != 0x41) { same = 0; } i = i + 1; }
+    assert_eq(same, 1, "none of it wrote into a block of the heap's");
+    #  What was built before the reset is gone; what is built after it works.
+    var t = tron_new(tron_config_default());
+    assert_eq(tron_load_policy(t, "[agent.\"a\"]\nallow = [\"x\"]\n"), TRON_ERR_NONE, "a new TRon loads a policy");
+    assert_eq(verdict_kind(tron_check(t, _mk_call_now("a", "x"))), VK_ALLOW, "and allows");
+    assert_eq(verdict_kind(tron_check(t, _mk_call_now("a", "y"))), VK_DENY, "and denies");
+    assert_eq(audit_verify_chain(tron_audit(t)), 0, "and its chain verifies");
     return 0;
 }
 
@@ -1949,6 +2342,7 @@ fn main() {
     test_tron_tool_defs();
     test_tool_results_plain();
     test_tool_results_escape();
+    test_tool_args_decoded();
     test_tool_results_long();
     test_gate_deny_unknown_agent();
     test_gate_allow_with_policy();
@@ -1968,9 +2362,22 @@ fn main() {
     test_rate_refill_bounded();
     test_rate_bucket_cap();
     test_policy_tool_refuses_comment_only();
+    test_policy_tool_loads_json();
     test_identifier_scan_bounded();
     test_gate_duplicate_name_refused();
+    test_unrecorded_call_flagged();
     test_alloc_failure_fails_closed();
+    test_rate_refused_key();
+    test_policy_copies_strings();
+    test_policy_add_refused();
+    test_scope_rate_state();
+    test_scope_policy_state();
+    test_scope_history_state();
+    test_scope_audit_state();
+    test_scope_gate_dispatch();
+    test_scope_limit();
+    test_audit_chain_owns_agent_id();
+    test_reset_keeps_scanner();
     return assert_summary();
 }
 

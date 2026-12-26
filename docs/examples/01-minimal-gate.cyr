@@ -25,17 +25,15 @@ include "lib/sakshi.cyr"
 # bayan: json / base64 / bigint; libro's canonical JSON uses it.
 include "lib/bayan.cyr"
 include "lib/net.cyr"
-# atomic / thread / thread_local and ct / keccak / random before sigil: its
-# hash path takes a per-thread scratch bank, and its ML-DSA surface calls
-# ct / keccak / random. Cyrius is single-pass; without them libro's
-# chain_append traps with SIGILL at run time.
+# atomic / thread / thread_local and ct / keccak / random before sigil, as in
+# src/main.cyr.
 include "lib/atomic.cyr"
 include "lib/thread.cyr"
 include "lib/thread_local.cyr"
 include "lib/ct.cyr"
 include "lib/keccak.cyr"
 include "lib/random.cyr"
-# process before sigil: its agnosys helpers call exec_capture.
+# process before sigil: its agnosys helpers start programs.
 include "lib/process.cyr"
 include "lib/sigil.cyr"
 

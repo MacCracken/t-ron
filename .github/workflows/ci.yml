@@ -47,8 +47,11 @@ jobs:
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Download, then run. In `curl … | sh` a failed download is an empty script,
+          # which succeeds, and the next step finds no `cyrius`.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Verify toolchain
@@ -186,6 +189,9 @@ jobs:
           done
           [ $fail -eq 0 ] || exit 1
 
+      - name: Fuzz (freed memory filled, every block guarded)
+        run: cyrius fuzz --poison
+
       - name: dist/t-ron.cyr and dist/t-ron.deps are up-to-date
         # `cyrius distlib` reads cyrius.cyml [lib] modules, compile-verifies
         # the bundle, and emits dist/t-ron.cyr plus the dist/t-ron.deps
@@ -270,7 +276,7 @@ jobs:
         # so prose that names a syscall is fine. `|| true` per file: grep
         # exits 1 on a clean file.
         run: |
-          HITS=$(for f in src/*.cyr tests/*.tcyr tests/*.bcyr docs/examples/*.cyr; do
+          HITS=$(for f in src/*.cyr tests/*.tcyr tests/*.bcyr tests/*.fcyr docs/examples/*.cyr; do
             sed -E 's/#.*$//' "$f" | grep -nE '\bsyscall[[:space:]]*\(' | sed "s|^|$f:|" || true
           done)
           if [ -n "$HITS" ]; then

@@ -19,15 +19,8 @@ include "lib/sakshi.cyr"
 # bayan — consolidated json/base64/bigint stdlib bundle (cyrius 6.1.25
 # carve; standalone modules retired from the 6.1.35+ snapshot). (2.1.6)
 include "lib/bayan.cyr"
-# atomic/thread/thread_local + ct/keccak/random MUST precede sigil —
-# sigil 3.12.1's serial hash path self-installs a TLS scratch bank
-# (crypto_scratch's cbank() → thread_local_alloc, cyrius 6.4.65) and its
-# ML-DSA surface references ct_eq_bytes_lens / _keccak_* / random_bytes.
-# This bench previously included sigil ahead of ct (and with no
-# thread_local at all) — a latent SIGILL landmine that stayed quiet only
-# because the older sigil's crypto_scratch never hit the TLS path. The
-# 3.7.14+ line does, so the harness would core-dump (exit 132) at first
-# crypto use without this ordering — the failure mode libro / bote document. (2.1.8)
+# atomic / thread / thread_local and ct / keccak / random before sigil, as in
+# src/main.cyr.
 include "lib/atomic.cyr"
 include "lib/thread.cyr"
 include "lib/thread_local.cyr"

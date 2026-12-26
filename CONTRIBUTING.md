@@ -14,15 +14,16 @@ project conventions.
 ## Prerequisites
 
 - **Cyrius toolchain** — version pinned in `cyrius.cyml`
-  (`cyrius = "6.7.18"` as of 2.2.4). Install per the
+  (`cyrius = "6.7.24"` as of 2.2.6). Install per the
   [cyrius README](https://github.com/MacCracken/cyrius).
   `cyrius.cyml [package].cyrius` is the **single source of truth** —
   CI and the release workflow both read the pin from it, so there is
   no second place to edit. (The legacy `.cyrius-toolchain` file was
   retired at 2.1.3 and no longer exists in the tree.)
-- Sibling-checkout the local AGNOS deps (`libro`, `bote`) under
-  `../` if you want `cyrius deps` to resolve via path overrides
-  instead of fetching git tags.
+- To build against a sibling checkout (`libro`, `bote`), add a `path`
+  line to its section of `cyrius.cyml` and build with
+  `CYRIUS_LOCAL=1`. Drop the line before committing: every other build
+  resolves the git tags.
 
 ## Common Commands
 
@@ -31,11 +32,12 @@ project conventions.
 | `cyrius deps` | Populate `./lib/` from the version-pinned stdlib + tagged libro/bote modules. Run before any build/test/check. `./lib/` is gitignored — the contract is the `cyrius.lock` pin, not the bytes on disk. |
 | `cyrius deps --locked` | Check that the tags resolve to exactly the committed `cyrius.lock` (every hash, line and commit pin), writing nothing. What CI and the release run, with `CYRIUS_LOCKED=1` set job-wide. |
 | `cyrius build src/main.cyr build/t-ron` | Build the production binary. |
-| `cyrius test tests/t-ron.tcyr` | Run the main test compile unit (407 assertions). |
-| `cyrius test tests/t-ron-crypto.tcyr` | Run the crypto / signing / audit-export suite (64 assertions). |
-| `cyrius test tests/t-ron-safety.tcyr` | Run the AGNOS safety engine suite (239 assertions). |
-| `cyrius test tests/t-ron-detect.tcyr` | Run the detection suite: scanner, pattern, correlation, LLM scan (192 assertions). |
-| `cyrius bench tests/t-ron.bcyr` | Run the 5-bench pipeline harness. |
+| `cyrius test tests/t-ron.tcyr` | Run the main test compile unit (542 assertions). |
+| `cyrius test tests/t-ron-crypto.tcyr` | Run the crypto / signing / audit-export suite (73 assertions). |
+| `cyrius test tests/t-ron-safety.tcyr` | Run the AGNOS safety engine suite (324 assertions). |
+| `cyrius test tests/t-ron-detect.tcyr` | Run the detection suite: scanner, pattern, correlation, LLM scan (277 assertions). |
+| `cyrius fuzz --poison` | Run the fuzz harness: generated text into the scanner, the injection detector, the policy loader, the LLM-reply parser, the safety engine, the gate and the tools, and the correlation detector against a model of it. |
+| `cyrius bench tests/t-ron.bcyr` | Run the 6-bench harness. |
 | `./scripts/bench-history.sh` | Run benches + append a row to `bench-history.csv` tagged with the current commit. |
 | `cyrius distlib` | Regenerate `dist/t-ron.cyr` for downstream consumers (daimon / phylax / bote middleware). |
 | `CYRIUS_STATS=1 cyrius build src/main.cyr build/t-ron` | Print the capacity meter (`fn_table` / `identifiers` / etc.) at the tail of stdout. |
@@ -50,6 +52,7 @@ cyrius test tests/t-ron.tcyr
 cyrius test tests/t-ron-crypto.tcyr
 cyrius test tests/t-ron-safety.tcyr
 cyrius test tests/t-ron-detect.tcyr
+cyrius fuzz --poison
 cyrius distlib
 git diff --exit-code dist/t-ron.cyr   # bundle must match src/
 ```
@@ -57,7 +60,7 @@ git diff --exit-code dist/t-ron.cyr   # bundle must match src/
 CI runs the same gates plus a manifest-completeness check
 (`[lib]` modules ⊇ `main.cyr` `src/` includes), a capacity gate
 (fail if `fn_table` or `identifiers` cross 95 %), a smoke test of
-the built binary, and benchmark capture. See
+the built binary, two security gates, and benchmark capture. See
 `.github/workflows/ci.yml`.
 
 ## Release Discipline
@@ -90,9 +93,10 @@ benchmark numbers (`tests/t-ron.bcyr` / `bench-history.csv`).
      `tests/t-ron-crypto.tcyr`.
    - AGNOS safety engine work goes in
      `tests/t-ron-safety.tcyr`.
-   - Add a 4th test file only if a new domain emerges; existing
-     splits hit a parser-state threshold, not an organizational
-     preference.
+   - Scanner, pattern, correlation and LLM-scan vectors go in
+     `tests/t-ron-detect.tcyr`.
+   - A check that keeps state between calls also gets a scope test
+     (see the [testing guide](docs/guides/testing.md)).
 6. Update `docs/architecture/overview.md` (module map),
    `docs/development/roadmap.md` (Shipped row when the patch
    tags), and `docs/doc-health.md` (touch the relevant row).
@@ -102,12 +106,11 @@ benchmark numbers (`tests/t-ron.bcyr` / `bench-history.csv`).
 
 - **No raw panics / unguarded exits in library code.** Cyrius
   doesn't have `unwrap()` or `panic!`, but the analogue is an
-  unguarded `syscall(60, ...)` or implicit out-of-bounds — guard
+  unguarded `sys_exit(...)` or implicit out-of-bounds — guard
   at the boundary. Security checks fail-closed; deny on doubt.
 - **Constant-time comparisons** for any token / signature /
   secret material. Use `ct_eq_bytes` / `ct_eq_bytes_lens` from
-  `lib/ct.cyr` (the `src/_libro_compat.cyr` shim aliases the
-  retired `ct_eq` name for libro 2.6.2's bundle internals).
+  `lib/ct.cyr`.
 - **Structured tracing** is not yet available in cyrius; use
   `sakshi_debug` / `sakshi_info` / `sakshi_warn` consistently
   where logs already exist.
@@ -126,10 +129,9 @@ benchmark numbers (`tests/t-ron.bcyr` / `bench-history.csv`).
 
 ## Testing
 
-- Unit tests go in the three-file split (`t-ron.tcyr` /
-  `-crypto.tcyr` / `-safety.tcyr`) — the splits are forced by
-  the cyrius compile-state threshold per compile unit, not by
-  organizational preference.
+- Unit tests go in the four-file split (`t-ron.tcyr` /
+  `-crypto.tcyr` / `-safety.tcyr` / `-detect.tcyr`), one compile
+  unit each.
 - The default test runner is the harness in `lib/assert.cyr`
   (`assert`, `assert_eq`, `assert_summary`).
 - All new security checks require tests for both detection
@@ -137,7 +139,7 @@ benchmark numbers (`tests/t-ron.bcyr` / `bench-history.csv`).
 - After any audit-path change, verify the libro chain stays
   intact under `audit_verify_chain()` — the
   `test_chain_integrity_many_writes` pattern is the contract.
-- Run the full three-file matrix locally before pushing; CI runs
+- Run the full four-file matrix locally before pushing; CI runs
   the same matrix plus benchmarks, the dist-freshness gate, and
   the manifest-completeness gate.
 

@@ -137,9 +137,16 @@ fn tron_status_handler(args, claims) {
     return _tron_result_text(buf, 0);
 }
 
+#  A string argument, decoded, or 0 when it is missing or not a string.
+#  JSON may spell any character as an escape (`team\/web`, `\u0061`), and the
+#  value is what counts: the audit log holds the id itself.
+fn _tron_arg_str(args, key) {
+    return jsonx_get_str_dec_a(default_alloc(), args, key);
+}
+
 fn tron_risk_handler(args, claims) {
     var audit = tron_audit(_tools_tron);
-    var agent_id = jsonx_get_str(args, "agent_id");
+    var agent_id = _tron_arg_str(args, "agent_id");
     if (agent_id == 0) { agent_id = ""; }
     var score_bp = query_agent_risk_score(audit, agent_id);
 
@@ -173,7 +180,7 @@ fn tron_audit_handler(args, claims) {
     if (limit > 1000)   { limit = 1000; }
 
     var audit = tron_audit(_tools_tron);
-    var agent_id = jsonx_get_str(args, "agent_id");
+    var agent_id = _tron_arg_str(args, "agent_id");
     var events = 0;
     if (agent_id != 0) { events = query_agent_audit(audit, agent_id, limit); }
     else               { events = query_recent_events(audit, limit); }
@@ -215,7 +222,8 @@ fn _tron_events_to_json(events) {
 }
 
 fn tron_policy_handler(args, claims) {
-    var toml_str = jsonx_get_str(args, "toml");
+    #  The quotes and line ends of a policy arrive as `\"` and `\n`.
+    var toml_str = _tron_arg_str(args, "toml");
     if (toml_str == 0) { return _tron_result_text("policy error: missing toml argument", 1); }
     if (strlen(toml_str) == 0) { return _tron_result_text("policy error: empty toml argument", 1); }
     var rc = tron_load_policy(_tools_tron, toml_str);

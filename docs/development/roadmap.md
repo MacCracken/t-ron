@@ -1,25 +1,24 @@
 # t-ron Roadmap
 
-> **Current**: `2.2.5` (cyrius 6.7.18; libro 2.11.3, bote-core
-> 3.8.15 via the transport-free `dist/bote-core.cyr` profile, sigil
-> 3.13.15 pinned first-party via `[deps.sigil]` — full
-> `dist/sigil.cyr`; majra 2.13.0 / patra 1.16.6 transitively). Full
-> pipeline (`tron_check_allow`) **~17.2 µs**, `audit_log` **~10.5
-> µs**, `policy_check` **~210 ns**, scanner **~0.4 µs**, safety
-> injection check **~26 µs**; **902 assertions** across four test
-> suites; a **689 KB** static binary; `dist/t-ron.cyr` single-file
-> consumer bundle (7 116 lines, 19 modules); CI resolves `cyrius deps
-> --locked` and runs two failing security gates.
+> **Current**: `2.2.6` (cyrius 6.7.24; libro 2.15.0, bote-core
+> 3.9.0 via the transport-free `dist/bote-core.cyr` profile, sigil
+> 3.14.10 pinned first-party via `[deps.sigil]` — full
+> `dist/sigil.cyr`; majra 2.13.1 / patra 1.17.3 transitively).
+> **1,216 assertions** across four test suites; a fuzz harness;
+> `dist/t-ron.cyr` single-file consumer bundle (7 424 lines, 19
+> modules); CI resolves `cyrius deps --locked` and runs two failing
+> security gates. Timings are in the [README](../../README.md#benchmarks).
 >
 > **2.2.3 was the P(-1) sweep**: four independent reviews of every
 > module, 74 items, every critical and high one fixed
 > ([audit report](../audit/2026-11-03.md)). **2.2.4** moved bote-core
-> to 3.8.9 and closed four of its five patch-sized follow-ups. The
-> rest are below, then feature work from **2.3.x**.
+> to 3.8.9 and closed four of its five patch-sized follow-ups, and
+> **2.2.6** most of the fifth. The rest is below, then feature work
+> from **2.3.x**.
 >
-> **Capacity is comfortable on every dimension**: `fn_table` **6 058
-> / 131 072 (5 %)**, `identifiers` **170 445 / 8 388 608 (2 %)**,
-> `code_size` **157 560 / 67 108 864 (0.2 %)**.
+> **Capacity is comfortable on every dimension**: `fn_table` **7 049
+> / 131 072 (5 %)**, `identifiers` **187 354 / 8 388 608 (2 %)**,
+> `code_size` **26 416 / 67 108 864 (under 0.1 %)**.
 >
 > **Full release history**: [CHANGELOG.md](../../CHANGELOG.md).
 > Rust archive preserved at git tag `0.90.0` under `rust-old/`.
@@ -73,9 +72,9 @@
 | **2.2.1** | **cyrius 6.7.18 + libro 2.11.3 / bote-core 3.8.0 / sigil 3.13.15 — Security: the tool handlers overran their buffers.** `tron_risk` copied an unbounded `agent_id` into `alloc(256)` and `tron_audit` sized its reply at `events × 160 + 32`; both now size each reply exactly and escape every value at both levels (the `text` is a JSON document inside a JSON string). Output for ordinary input byte-identical. Binary 2.28 MB → 676 KB (6.7.18 removes dead code 6.7.9 only NOPed). 426 assertions |
 | **2.2.2** | **bote-core 3.8.1 + the quick-item bundle.** `policy_check` does one hash lookup, not two (**−27 %**, 290 → 211 ns, isolated by an A/B). The crypto test's raw `syscall(39/62)` replaced with `sys_getpid` / `sys_kill` — the last warning in any build. CI's dist gate also diffs `dist/t-ron.deps` and no longer swallows a `distlib` failure (mutation-checked). `src/main.cyr` comments rewritten as present-tense rules. The assert-quirk watch row closed. The roadmap reorganized into 2.2.3 + feature lines. 426 assertions |
 | **2.2.3** | **The P(-1) sweep.** Four independent reviews of all 19 modules; 74 items, 3 critical and 16 high, all fixed: the gate checked tool names undecoded while bote ran them decoded (an escaped name passed a deny entry); SIGHUP reload skipped the signature check (now signed mode); the scanner never decoded JSON escapes; `DA_FLAG` skipped every later check; the TOML loader read comments as content and wiped the policy on a bad file (now strict and atomic); two more audit-log heap overruns; LLM scan read every real reply as clean and leaked its socket; the safety submodule failed open, leaked and was bypassable. New `src/json_text.cyr`, `tests/t-ron-detect.tcyr`, and two failing CI security gates. Scanner 9× faster. 847 assertions ([report](../audit/2026-11-03.md)) |
-
-| **2.2.5** | **bote-core 3.8.15; two constructors renamed so a host can link t-ron beside nein** (filed by daimon). No behaviour change. |
 | **2.2.4** | **bote-core 3.8.9 + four audit follow-ups.** bote 3.8.6's refusal of a request that names a key twice now covers what the gate forwards (pinned by a test that fails on 3.8.1). The identifier check reads at most 257 bytes (P12). Every input-sized buffer in `src/` that was written unchecked fails closed when it cannot be allocated: fixed deny reasons on the gate path, and a "safety: allocation failed" Blocked verdict from the safety engine (C14; 15 sites, each crashing 2.2.3). The safety injection detector folds 59 Cyrillic, Greek and Latin-extension lookalikes and the fullwidth letters to ASCII (S11). `require_utf8` output validation (S15; `SafetyRule` 80 → 88 bytes). 902 assertions |
+| **2.2.5** | **bote-core 3.8.15; two constructors renamed so a host can link t-ron beside nein** (filed by daimon). No behaviour change |
+| **2.2.6** | **cyrius 6.7.24, and memory that can be given back.** libro 2.15.0 / bote-core 3.9.0 / sigil 3.14.10. A host may run a call inside its own allocation scope and take the memory back (P10): before, the next call answered wrong, allowed what it should deny, or crashed. The correlation detector (part of D14) and the safety engine's rate buckets (S16) forget what has expired. Fixed: the audit chain failed to verify once a host reused its `agent_id` buffer; `tron_policy` refused every policy sent as JSON; `tron_risk` and `tron_audit` did not decode the `agent_id` they were asked about; grants, denials and safety violations kept the caller's pointers; the pattern analyzer allowed a call it could not record. The fuzz harness is real, and CI runs it. 1,216 assertions |
 
 See [CHANGELOG.md](../../CHANGELOG.md) for the full detail per release.
 
@@ -88,14 +87,16 @@ feature item, real-time alerts via daimon, moved to 2.4.x below.
 
 ## Remaining patch-sized follow-ups (unscheduled)
 
-What the 2.2.3 audit deferred and 2.2.4 left open, plus what 2.2.4
+What the 2.2.3 audit deferred and 2.2.6 left open, plus what 2.2.4
 measured. IDs refer to the [report](../audit/2026-11-03.md).
 
 | Item | IDs |
 |---|---|
-| Bound per-agent state: the pattern analyzer, the correlation detector and their intern tables, and the safety rate buckets. The allocator never frees, so evicting idle entries reclaims nothing; only a cap bounds the memory, and what a full table does (refuse a new agent, or stop tracking it) needs a decision | D14, S16 |
-| The per-call allocation t-ron never frees (~1 KB per `tron_check`, most of it the libro entry): an arena or freelist, or a documented restart budget | P10 |
-| The safety injection detector takes ~26 µs for a clean 117-byte prompt, 70× the payload scanner (`safety_injection_check`, first measured at 2.2.4) | — |
+| Bound the pattern analyzer's per-agent state: its call history, its 24-hour histogram and its table of names. None of it has an age at which it stops counting, so nothing can be forgotten without changing an answer. A cap bounds the memory, and what a full table does (refuse a new agent, stop tracking it, or forget the longest idle) needs a decision. The correlation detector and the safety rate buckets, which do have one, are done (2.2.6) | D14 |
+| Bound the audit chain. Every verdict stays in memory as a libro entry, about 0.7 KB, for the life of the process; the event ring is capped at 10,000 and the chain is not. libro can stream a chain to a store and keep only its end, but then `audit_chain_review` and a full `audit_verify_chain` need the store. Which one a TRon keeps, and where, needs a decision | — |
+| Give back what a policy load does not need. `policy_load_toml` parses on the process heap, outside any allocation scope of the host's, so a refused policy leaves its half-built engine and every temporary there, and an accepted one leaves the temporaries and the policy it replaced. `tron_policy` calls of 60 KB that name 3,395 agents and then fail to parse keep 1.6 MB each (measured at 2.2.6). Parsing in the caller's scope and copying out only an accepted policy covers a host that uses a scope; holding policies on the freelist covers every host | — |
+| The LLM scan speaks an API hoosh does not have. `llm_scan` posts `{model, prompt, system}` to `/infer` and reads a `text` field; hoosh serves `/v1/chat/completions` (`messages` in, `choices` out) and no release of it has had `/infer` (checked in 1.3.0, 2.0.0 and 3.0.2). The Rust version went through hoosh's own client; the port at 2.0.0 did not. Every scan against hoosh ends as `LLM_SCAN_ERROR`, never as clean. Found at 2.2.6 | — |
+| The safety injection detector takes ~17 µs for a clean 117-byte prompt, 64× the payload scanner (`safety_injection_check` at 2.2.6) | — |
 
 **Needing a minor** (each changes behaviour or a format; placement is
 the maintainer's call):
@@ -109,7 +110,7 @@ the maintainer's call):
 
 ## 2.3.x and later — open items, one line per minor
 
-Blockers were re-checked against the sibling repos on 2026-11-03.
+Blockers were re-checked against the sibling repos on 2026-12-25.
 
 ### 2.3.x — MCP surface and authorization
 
@@ -117,15 +118,15 @@ Blockers were re-checked against the sibling repos on 2026-11-03.
 |---|---|
 | **Tool titles and output schemas** | `tron_status`, `tron_risk` and `tron_audit` return a JSON document inside a text block. bote 3.8.0's `outputSchema` / `structuredContent` and 3.8.1's `tool_def_with_title` let them declare that shape, so a client can read it without parsing text. Changes what `tools/list` and each result carry. **Unblocked** |
 | **Audit-tool authorization** | Gate `tron_audit` / `tron_policy` on caller identity read from `claims`, which the 2.1.0 handler-ABI change already plumbs through. The bote side is ready: 3.6.x verifies JWTs (RS256 / ES256 from a JWK Set, audience, `403 insufficient_scope`). **Blocked** on the agnosticos claims schema; agnosticos's own planning (`native-display-protocol.md`) still says "real auth waits on the claims schema" |
-| **Description-hash pinning** (audit F1 follow-up) | Integrate when bote has the primitive. **Blocked upstream**: bote 3.8.9's full bundle (`dist/bote.cyr`, all of `src/`) has no description-hash symbol |
+| **Description-hash pinning** (audit F1 follow-up) | Integrate when bote has the primitive. **Blocked upstream**: bote 3.9.0's full bundle (`dist/bote.cyr`, all of `src/`) has no description-hash symbol |
 
 ### 2.4.x — Ecosystem integration
 
 | Item | Status |
 |---|---|
-| **Real-time alerts via the daimon event bus** | Publish `audit_log` events on agreed majra topics. daimon 2.5.2 exposes `msg_bus_publish` (`daimon/src/ipc.cyr:268`). **Conditional**: daimon defines no security or t-ron topic yet |
-| **agnoshi intents** | Natural-language security queries over the surface t-ron's MCP tools already cover. agnoshi now exists (2.2.0), so the old "availability" blocker is gone. **Next step**: read its intent API and scope the binding |
-| **Dashboard integration (aethersafha)** | Surface the `query_*` calls on aethersafha's security panel. aethersafha now exists (0.17.7), so the "not present locally" blocker is gone. **Next step**: its panel API |
+| **Real-time alerts via the daimon event bus** | Publish `audit_log` events on agreed majra topics. daimon 2.5.6 exposes `msg_bus_publish` (`daimon/src/ipc.cyr:268`). **Conditional**: daimon defines no security or t-ron topic yet |
+| **agnoshi intents** | Natural-language security queries over the surface t-ron's MCP tools already cover. agnoshi now exists (2.2.1), so the old "availability" blocker is gone. **Next step**: read its intent API and scope the binding |
+| **Dashboard integration (aethersafha)** | Surface the `query_*` calls on aethersafha's security panel. aethersafha 0.18.3 has the panel's model: `sec_ui_show_security_alert(u, alert)` takes an alert built by `sec_alert_new` (`src/security_ui.cyr`). **Next step**: how a verdict gets from the process t-ron runs in to the desktop's |
 
 ### 2.5.x — Capability-source policy (L3 of agent-injection defense)
 
@@ -199,5 +200,6 @@ CHANGELOG entries.
 | `secret` is a storage-class keyword in 5.10.x | ✅ t-ron has no `secret` identifiers; only one string-literal use in tests/t-ron-crypto.tcyr (safe) |
 | `cyrius distlib` emits a bundled dep into the `.deps` sidecar as a **stdlib leaf** whenever the module basename does not match the dep name (`[deps.bote]` + `dist/bote-core.cyr` → basename `bote-core` ≠ dep `bote`) | ✅ Resolved at 2.1.9 — renamed the dep to `[deps.bote-core]`. **This bit twice**: 2.1.8 diagnosed the identical mechanism for `sigil` and fixed *that* instance, while the `bote-core` line sat in the same file undetected, because the 2.1.8 check was "sidecar byte-identical to previous release" rather than "every sidecar line is a real stdlib module". **The durable rule: validate `dist/t-ron.deps` against the toolchain stdlib listing, not against the last release** — a regression check cannot catch a defect that predates the baseline |
 | `warning: refusing to overwrite stdlib leaf '<name>'` — a dep's sidecar names a package as a stdlib leaf, and it resolves *before* t-ron's own `[deps.<name>]` pin, so the snapshot copy wins and t-ron's pin is skipped | ✅ Resolved twice by ordering, not by luck: majra's sidecar vs `[deps.sigil]` (removed with the majra pin at 2.1.11), then bote-core 3.3.17's sidecar vs `[deps.sigil]` (section moved first at 2.1.12). Both times the bytes matched, so nothing broke — but the warning means the declared pin is not the one compiled. Treat it as a defect, and fix it by resolution order |
+| State that outlives a call could only live on the bump heap: `vec` and `map` had no way onto the freelist, so nothing could be evicted, and a host's allocation scope or `alloc_reset` took t-ron's state with it | ✅ Resolved at 2.2.6 — cyrius 6.7.21 has `fl_allocator()` for the `_a` verbs, `vec_free_a` and `map_iter_ctx`, and `alloc_push(default_alloc())` keeps an allocation out of a host's scope |
 | cyrius 6.7.6 "git first": a `path` beside `git` / `tag` becomes a local-mode override, and `cyrius deps --locked` replaces hand-rolled lock guards (a note cyrius recorded in this roadmap for the next pin move) | ✅ Done. The `path` lines were retired at 2.1.12, and CI and the release resolve `--locked` with `CYRIUS_LOCKED=1` since 2.2.0. The old `cyrius deps` + `--verify` pair passed a lock missing an entry; `--locked` refuses it |
 

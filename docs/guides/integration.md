@@ -1,12 +1,12 @@
 # Integration Guide
 
 Step-by-step walkthrough for embedding t-ron in a bote-based MCP
-service. **Current for t-ron 2.2.4** (cyrius 6.7.18 · libro 2.11.3 ·
-bote-core 3.8.9 · sigil 3.13.15).
+service. **Current for t-ron 2.2.6** (cyrius 6.7.24 · libro 2.15.0 ·
+bote-core 3.9.0 · sigil 3.14.10).
 
 > **Every sample in this guide is verified.** §1–§2 and the §3–§7
 > program were built against `dist/t-ron.cyr` in a clean-room project
-> declaring only `[deps.t-ron]`, and run, at 2.2.4 on cyrius 6.7.18,
+> declaring only `[deps.t-ron]`, and run, at 2.2.6 on cyrius 6.7.24,
 > before being written down. The outputs quoted in §4 and §7 are that
 > run's.
 
@@ -19,8 +19,8 @@ Add one block to your `cyrius.cyml`:
 name = "your-service"
 version = "0.1.0"
 language = "cyrius"
-# t-ron 2.2.x needs cyrius >= 6.7.2
-cyrius = "6.7.18"
+# t-ron 2.2.6 needs cyrius >= 6.7.21
+cyrius = "6.7.24"
 
 [build]
 entry = "src/main.cyr"
@@ -28,7 +28,7 @@ output = "build/your-service"
 
 [deps.t-ron]
 git = "https://github.com/MacCracken/t-ron.git"
-tag = "2.2.4"
+tag = "2.2.6"
 modules = ["dist/t-ron.cyr"]
 ```
 
@@ -56,51 +56,11 @@ Expect `6 deps resolved` and a populated `./lib/`.
 
 ## 2. Wire the gate
 
-Cyrius resolves forward references in a **single pass**, so include
-order is load-bearing. This is the order t-ron itself uses; copy it:
+`cyrius build` puts every resolved dependency in the compile unit, in
+the right order, before your own source. Your program needs one include,
+or none at all:
 
 ```cyrius
-include "lib/string.cyr"
-include "lib/fmt.cyr"
-include "lib/alloc.cyr"
-include "lib/vec.cyr"
-include "lib/str.cyr"
-include "lib/slice.cyr"
-include "lib/syscalls.cyr"
-include "lib/io.cyr"
-include "lib/args.cyr"
-include "lib/tagged.cyr"
-include "lib/assert.cyr"
-include "lib/fnptr.cyr"
-include "lib/hashmap.cyr"
-include "lib/regex.cyr"
-include "lib/chrono.cyr"
-include "lib/freelist.cyr"
-include "lib/sakshi.cyr"
-include "lib/bayan.cyr"          # json / base64 / bigint since 2.1.6
-include "lib/net.cyr"
-
-# atomic / thread / thread_local MUST precede sigil — sigil's hash path
-# self-installs a per-thread TLS scratch bank. Omit them and the SHA-256
-# inside libro's chain_append traps with SIGILL at *runtime*, not at
-# compile time.
-include "lib/atomic.cyr"
-include "lib/thread.cyr"
-include "lib/thread_local.cyr"
-
-# ct / keccak / random MUST also precede sigil (ML-DSA surface).
-include "lib/ct.cyr"
-include "lib/keccak.cyr"
-include "lib/random.cyr"
-
-# process before sigil (its agnosys helpers call exec_capture); sync
-# before libro (cyrius is single-pass).
-include "lib/process.cyr"
-include "lib/sync.cyr"
-
-include "lib/sigil.cyr"
-include "lib/libro.cyr"
-include "lib/bote-core.cyr"      # transport-free profile
 include "lib/t-ron.cyr"          # the dist bundle
 ```
 
@@ -108,6 +68,7 @@ Then use the gate:
 
 ```cyrius
 fn main() {
+    alloc_init();
     var cfg = tron_config_default();
     var t   = tron_new(cfg);
 
@@ -164,9 +125,9 @@ fn build_gate(policy_toml) {
   leaves the tool missing from `tools/list`. Names, schema types,
   property names and `required` entries are C strings: never pass a
   `Str` (`str_from(…)`).
-- **A policy is one C string.** cyrius has no adjacent-literal
-  concatenation, so write the TOML with `\n` escapes (§4), or read it
-  from a file.
+- **A policy is one C string.** Write the TOML with `\n` escapes (§4),
+  joining literals with `+` if you like (cyrius 6.7.19 and later), or
+  read it from a file.
 - **The loader is strict.** A stray byte, an unknown key, an unclosed
   array or header, or a file with no `[agent."…"]` section is refused
   with `TRON_ERR_POLICY_CONFIG`, and the policy already loaded stays.
@@ -189,7 +150,7 @@ fn handle_line(gate, agent_id, line) {
 ```
 
 With the policy
-`"[agent.\"web-agent\"]\nallow = [\"echo\", \"tron_*\"]\ndeny = [\"aegis_*\"]\n"`,
+`"[agent.\"web-agent\"]\nallow = [\"echo\", \"tron_*\"]\ndeny = [\"aegis_*\", \"tron_policy\"]\n"`,
 a `tools/call` of `echo` from `web-agent` reaches the handler, and bote
 wraps its bare JSON in a text block:
 
@@ -210,6 +171,68 @@ Deny codes: `unauthorized`, `rate_limited`, `injection_detected`,
 checks the tool name **decoded**, as bote will run it, so an escaped
 spelling cannot slip past a deny entry. `agent_id` is trusted as given:
 authenticate the caller before you pass it in.
+
+⚠ **`tron_policy` replaces the whole policy, for every agent.** `tron_*`
+covers it, and so does `*`: an agent allowed either, and not denied
+`tron_policy` by name as above, can hand itself any permission with one
+call. A signed policy (§5) refuses the tool whoever calls it.
+
+### Giving a call's memory back
+
+What a call allocates stays until the process ends, unless you take it
+back. From 2.2.6 on you can, with an allocation scope of your own around
+the call:
+
+```cyrius
+#  Once, in main after alloc_init(): it grows when a request needs more.
+var arena = arena_allocator_growable(65536);
+
+fn handle_line_scoped(arena, gate, agent_id, line) {
+    alloc_push(arena);
+    var out = handle_line(gate, agent_id, line);
+    alloc_pop();
+    #  ... write `out` to the client ...
+    reset_via(arena);                        # now the request and its reply are gone
+    return 0;
+}
+```
+
+- **Use an arena that grows.** `arena_allocator(n)` holds `n` bytes and
+  refuses the rest, and neither bote's dispatcher nor t-ron's small
+  fixed-size records survive a refusal: the process crashes. The echo
+  above takes about twelve times the length of its argument, so 6,000
+  bytes fill a 64 KB arena. A growable one takes more from the process
+  heap, and keeps it for the next call.
+- **Everything the call made is in the arena**: the request, the verdict,
+  its reason, the response. Use or copy what you need before the reset.
+- **What t-ron keeps is not.** The audit entry, rate buckets, call
+  history, a policy the `tron_policy` tool loaded, what `policy_grant`,
+  `policy_revoke` and `safety_engine_record_violation` were given, and
+  every buffer t-ron reuses come from the process heap or the freelist,
+  and later calls find them. The audit entry is the bulk of what repeated
+  calls keep, unless they load a policy (next point), and stays for the life
+  of the process. Over 12,000 calls to the gate above, its rate limit
+  raised, an allowed call kept 0.7 KB of process memory and a denied one
+  0.8 KB; without the arena they kept 1.5 and 2.2 KB.
+- **A policy load is not given back either**, whether the policy is accepted
+  or refused, and whether it comes from `tron_policy`, a file or a reload.
+  All that parsing allocates stays on the process heap: `tron_policy` calls
+  of 61 KB, 800 agents with three patterns each, kept 432 KB each, loaded or
+  refused. An agent that may call the tool can repeat it, one more reason to
+  deny it by name.
+- **Build the gate outside the scope**: the TRon, the registry, the
+  dispatcher and your handlers' own state. The same goes for a safety
+  engine, a circuit breaker, a policy verifier, and every safety policy and
+  rule with the strings in it: t-ron keeps the pointer you give it.
+- **`alloc_reset` is not a way to do this.** It ends every block of the
+  process heap, and the TRon, its policies, its history and its audit chain
+  are there. If you call it, build the gate again before the next call;
+  only t-ron's static tables and its freelist buffers are still good.
+  Nothing frees what the old gate held on the freelist, about 1.6 KB.
+- **Leave two scopes free.** cyrius allows 16 to be open at once, and
+  t-ron opens up to two of its own inside a call.
+- **It does nothing once a thread has started.** cyrius then routes no
+  allocation to a scope: the call works as before, and its memory stays.
 
 ## 5. Signed policies (recommended for production)
 
@@ -285,15 +308,15 @@ Policies are TOML with per-agent `[agent."NAME"]` sections. Rules:
 allow = ["tarang_*", "rasa_read"]
 
 [agent."admin"]
-allow = ["*"]
+allow = ["*"]                     # tron_policy too: may replace this policy
 deny = ["ark_remove"]
 
 [agent."restricted"]
-allow = ["tarang_probe"]
-deny  = ["*"]                     # deny-all except tarang_probe
+allow = ["tarang_probe"]          # and nothing else: see "Unknown tool"
 
 [agent."limited"]
 allow = ["*"]
+deny  = ["tron_policy"]           # "*" and "tron_*" cover it
 
 [agent."limited".rate_limit]
 calls_per_minute = 30
