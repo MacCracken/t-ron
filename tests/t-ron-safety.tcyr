@@ -880,8 +880,10 @@ fn test_rate_idle_buckets_evicted() {
         store8(agent + 6 + fmt_int_buf(i, agent + 6), 0);
         memcpy(agent, "agent-", 6);
         safety_engine_check_action(e, agent, busy);
-        #  Age its one timestamp out of the window, as a minute would.
-        vec_set(_t_bucket(e, agent, r), 0, 1);
+        #  Age its one timestamp out of the window, as a minute would. The
+        #  clock starts at boot, so on a machine up for less than a minute
+        #  this is below zero, and any fixed time would still be inside.
+        vec_set(_t_bucket(e, agent, r), 0, clock_now_ns() - SAFETY_RATE_WINDOW_NS - 1);
         i = i + 1;
     }
     var m = load64(e + 16);
